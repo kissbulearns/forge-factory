@@ -194,4 +194,40 @@ See \`queries.soql\`.
 `,
     files: { 'queries.soql': '-- Verified queries go here. One comment line above each: what it answers, org alias, date verified.\n' },
   },
+  {
+    slug: 'automation-database',
+    name: 'Automation database (PostgreSQL)',
+    description: 'Layout of the PostgreSQL database the automations read and write, the named statements that are registered for it, and when to use each. Use for any request that needs data from, or a change to, that database.',
+    tags: ['postgresql', 'database', 'automation', 'sql'],
+    body: `${TEMPLATE_NOTE.replace('<org alias>', '<connection name>')}
+
+## When to use
+A request needs data that lives in the automation database, or needs a record there added or updated.
+
+## Connection
+- Name: _to be confirmed (one of the registered PostgreSQL connections listed in your context)_
+- Access: _named statements only, or ad-hoc SELECT as well_
+
+## Tables
+Fill one row per table once described with pg_describe. Record names exactly.
+
+| Purpose | Schema.table | Key columns | References | Verified on |
+|---|---|---|---|---|
+| _unverified_ | | | | |
+
+## Named statements
+| Statement | Reads or writes | Parameters, in order | Use it when |
+|---|---|---|---|
+| _unverified_ | | | |
+
+## Rules
+- Reads: pg_run with a named statement where one fits; pg_query only where the connection allows it.
+- Changes: only pg_write with a named statement. If none fits, say which statement an administrator would need to add.
+- Never select or print columns that hold credentials.
+
+## Pitfalls
+- _Record time zones, soft-delete flags, and which columns other automations depend on, once confirmed._
+`,
+    files: { 'queries.sql': '-- Verified SELECTs go here. One comment line above each: what it answers, connection, date verified.\n' },
+  },
 ];

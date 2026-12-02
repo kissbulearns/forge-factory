@@ -9,7 +9,9 @@ import { defaultConfig, isAllowedPath, type FactoryConfig } from '../src/factory
 import { buildPreview, createSnapshot, deployments, listSnapshots, manifestOf, prepareWorkspace, publish, recordDeployment, restoreSnapshot } from '../src/factory/deploy';
 import { analyse, type RawInventory } from '../src/factory/inventory';
 import { JobStore } from '../src/factory/jobs';
+import { checkSelect, pgDescribe, pgPrompt, pgRun, pgSelect } from '../src/factory/postgres';
 import { redact, redactDeep } from '../src/factory/redact';
+import { forgetSecrets as secretsReset } from '../src/factory/secrets';
 import { checkOrg, checkSoql, connectionMode, forgetSessions, net, sfDescribe, sfQuery } from '../src/factory/salesforce';
 import { Store } from '../src/factory/store';
 import { atLeast, canSeeApp, passwordProblem, Users } from '../src/factory/users';
@@ -293,5 +295,96 @@ test('Salesforce: a direct connection signs in, stays on Salesforce hosts and ne
   } finally {
     net.fetch = real;
     forgetSessions();
+  }
+});
+
+test('PostgreSQL: only a single SELECT passes the ad-hoc check, and the model is told nothing about internal items', () => {
+  assert.equal(checkSelect('select a from t where b = \'x;y\' ;'), "select a from t where b = 'x;y'");
+  assert.equal(checkSelect('WITH x AS (SELECT 1) SELECT * FROM x'), 'WITH x AS (SELECT 1) SELECT * FROM x');
+  for (const bad of ['UPDATE t SET a = 1', 'select 1; drop table t', 'select 1 -- x', 'select 1 /* x */', 'select $$;$$', 'delete from t', '', 7]) {
+    assert.throws(() => checkSelect(bad), Error, String(bad));
+  }
+  const cfg: FactoryConfig = {
+    ...defaultConfig(),
+    postgres: {
+      connections: { main: { access: 'named' }, vault: { access: 'internal' } },
+      statements: { 'list-things': { connection: 'main', sql: 'select 1', params: ['kind'] }, 'fix-thing': { connection: 'main', sql: 'update t set a = $1', write: true }, 'org-credentials': { connection: 'vault', sql: 'select secret from hidden_table', internal: true }, hidden: { connection: 'main', sql: 'select 2', internal: true } },
+    },
+  };
+  const text = pgPrompt(cfg);
+  assert.match(text, /list-things \[main, read\] \(kind\)/);
+  assert.match(text, /fix-thing \[main, WRITE, needs approval\]/);
+  assert.ok(!/vault|org-credentials|hidden/.test(text));
+  assert.match(pgPrompt(defaultConfig()), /will refuse/);
+});
+
+// Runs only when a throwaway database is supplied: FORGE_TEST_PG_URL=postgresql://... npm test
+test('PostgreSQL: live reads, approved-style writes, masking and the credential lookup', { skip: !process.env.FORGE_TEST_PG_URL }, async () => {
+  const root = tmp();
+  const envFile = path.join(root, 'secrets.env');
+  fs.writeFileSync(envFile, `PG_MAIN_URL = "${process.env.FORGE_TEST_PG_URL}"\nPG_VAULT_URL = "${process.env.FORGE_TEST_PG_URL}"\n`);
+  const cfg: FactoryConfig = {
+    ...defaultConfig(),
+    envFile,
+    salesforce: { orgs: ['db-org'], maxRows: 50, credentialStatement: 'org-credentials' },
+    postgres: {
+      connections: { main: { access: 'select', maxRows: 3 }, named: { access: 'named' }, vault: { access: 'internal' } },
+      statements: {
+        setup: { connection: 'vault', internal: true, write: true, sql: 'CREATE TABLE IF NOT EXISTS forge_test_runs (id int primary key, name text, api_token text, done boolean default false)' },
+        clear: { connection: 'vault', internal: true, write: true, sql: 'TRUNCATE forge_test_runs' },
+        seed: { connection: 'vault', internal: true, write: true, sql: "INSERT INTO forge_test_runs (id, name, api_token) SELECT g, 'run ' || g, 'tok-' || g FROM generate_series(1, 5) g" },
+        drop: { connection: 'vault', internal: true, write: true, sql: 'DROP TABLE forge_test_runs' },
+        'by-id': { connection: 'main', params: ['id'], sql: 'SELECT id, name, api_token FROM forge_test_runs WHERE id = $1' },
+        'sneaky-read': { connection: 'main', sql: 'UPDATE forge_test_runs SET done = true RETURNING id' },
+        'mark-done': { connection: 'main', write: true, params: ['id'], sql: 'UPDATE forge_test_runs SET done = true WHERE id = $1' },
+        'org-credentials': { connection: 'vault', internal: true, sql: "SELECT 'https://acme.my.salesforce.com' AS login_url, 'cid' AS client_id, 'db-held-secret' AS client_secret WHERE $1 = 'db-org'" },
+      },
+    },
+  };
+  secretsReset();
+  for (const s of ['setup', 'clear', 'seed']) await pgRun(cfg, { statement: s }, 'factory');
+  try {
+    const q = await pgSelect(cfg, { connection: 'main', sql: 'SELECT id, name, api_token FROM forge_test_runs ORDER BY id' });
+    assert.equal(q.rows.length, 3);
+    assert.equal(q.truncated, true);
+    assert.deepEqual(q.rows[0], { id: 1, name: 'run 1', api_token: '[REDACTED]' });
+    await assert.rejects(pgSelect(cfg, { connection: 'main', sql: 'WITH d AS (DELETE FROM forge_test_runs RETURNING id) SELECT * FROM d' }), /data-modifying|read-only/);
+    await assert.rejects(pgSelect(cfg, { connection: 'named', sql: 'SELECT 1' }), /not enabled/);
+    await assert.rejects(pgSelect(cfg, { connection: 'vault', sql: 'SELECT 1' }), /not enabled/);
+
+    const d = await pgDescribe(cfg, { connection: 'main', table: 'forge_test_runs' });
+    assert.deepEqual(d.primaryKey, ['id']);
+    assert.ok((d.columns as { name: string }[]).some((c) => c.name === 'api_token'));
+
+    assert.equal((await pgRun(cfg, { statement: 'by-id', params: [2] }, 'model-read')).rows[0].name, 'run 2');
+    await assert.rejects(pgRun(cfg, { statement: 'by-id', params: [{ a: 1 }] }, 'model-read'), /parameter/);
+    // A statement that is not marked as a write cannot change anything.
+    await assert.rejects(pgRun(cfg, { statement: 'sneaky-read' }, 'model-read'), /read-only/);
+    await assert.rejects(pgRun(cfg, { statement: 'mark-done', params: [2] }, 'model-read'), /pg_write/);
+    await assert.rejects(pgRun(cfg, { statement: 'org-credentials', params: ['db-org'] }, 'model-read'), /No named statement/);
+    await assert.rejects(pgRun(cfg, { statement: 'drop' }, 'model-write'), /No named statement/);
+    assert.equal((await pgRun(cfg, { statement: 'mark-done', params: [2] }, 'model-write')).rowCount, 1);
+    assert.equal((await pgSelect(cfg, { connection: 'main', sql: 'SELECT id FROM forge_test_runs WHERE done' })).rows.length, 1);
+
+    // Org credentials come from the database, reach the sign-in request, and never reach the result.
+    const bodies: string[] = [];
+    const real = net.fetch;
+    net.fetch = async (url, init) => {
+      bodies.push(String(init?.body ?? ''));
+      if (url.endsWith('/services/oauth2/token')) return new Response(JSON.stringify({ access_token: 'T', instance_url: 'https://acme.my.salesforce.com' }), { status: 200 });
+      return new Response(JSON.stringify({ totalSize: 0, records: [] }), { status: 200 });
+    };
+    try {
+      forgetSessions();
+      assert.equal(connectionMode(cfg, 'db-org'), 'credentials from PostgreSQL');
+      const r = await sfQuery(cfg, { org: 'db-org', soql: 'SELECT Id FROM Account' });
+      assert.match(bodies[0], /client_secret=db-held-secret/);
+      assert.ok(!JSON.stringify(r).includes('db-held-secret'));
+    } finally {
+      net.fetch = real;
+      forgetSessions();
+    }
+  } finally {
+    await pgRun(cfg, { statement: 'drop' }, 'factory');
   }
 });

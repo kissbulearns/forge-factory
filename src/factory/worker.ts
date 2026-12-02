@@ -16,6 +16,7 @@ import { FACTORY_TOOLS, FactoryExt } from './factoryTools';
 import { analyse, collect, saveInventory, summarise } from './inventory';
 import { APPROVAL_ROLE, EventLog, isActive, Job, JobStore, Requirements, Stage, Tracker } from './jobs';
 import { runChange, runRollback } from './pipeline';
+import { pgPrompt } from './postgres';
 import { redact } from './redact';
 import { connectionMode } from './salesforce';
 import { Skills } from './skills';
@@ -355,6 +356,7 @@ export class Worker {
         : '# Application in scope\nNone selected. This workspace is an empty scratch folder for the job. Use catalog_list to see the applications the factory knows.',
       this.skills.indexPrompt(),
       this.cfg.salesforce.orgs.length ? `# Salesforce\nRegistered read-only org aliases: ${this.cfg.salesforce.orgs.map((o) => `${o} (via ${connectionMode(this.cfg, o)})`).join(', ')}. Use sf_describe and sf_query; whether the Salesforce CLI is installed does not matter to you.` : '# Salesforce\nNo org alias is registered, so sf_describe and sf_query will refuse.',
+      pgPrompt(this.cfg),
       o.context ?? '',
     ].filter(Boolean).join('\n\n');
     const policy: Policy = { ...defaultPolicy(), contextWindow: this.cfg.model.contextWindow, protectedPaths: app?.rules.protectedPaths ?? [], ...o.policy };

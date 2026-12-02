@@ -4,7 +4,9 @@
   "description": "A server-hosted software factory: a browser control plane and a durable agent worker that inventory, maintain, build and publish approved applications on a Windows server.",
   "private": true,
   "license": "Apache-2.0",
-  "engines": { "node": ">=20" },
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
     "build": "node esbuild.mjs",
     "typecheck": "tsc --noEmit",
@@ -15,10 +17,12 @@
   "devDependencies": {
     "@types/dompurify": "^3.0.5",
     "@types/node": "^20.14.0",
+    "@types/pg": "^8.23.1",
     "dompurify": "^3.2.0",
     "esbuild": "^0.24.0",
     "ignore": "^6.0.2",
     "marked": "^14.1.0",
+    "pg": "^8.23.1",
     "typescript": "^5.6.0"
   }
 }

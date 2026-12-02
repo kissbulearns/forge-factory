@@ -2,14 +2,69 @@
   "dataDir": "D:\\ForgeFactory\\data",
   "host": "127.0.0.1",
   "port": 8787,
-  "tls": { "pfx": "D:\\ForgeFactory\\certs\\factory.pfx", "passphraseEnv": "FORGE_FACTORY_PFX_PASSPHRASE" },
+  "tls": {
+    "pfx": "D:\\ForgeFactory\\certs\\factory.pfx",
+    "passphraseEnv": "FORGE_FACTORY_PFX_PASSPHRASE"
+  },
   "envFile": "D:\\ForgeFactory\\secrets\\.env",
-  "allowedRoots": ["D:\\Apps", "D:\\Source"],
+  "allowedRoots": [
+    "D:\\Apps",
+    "D:\\Source"
+  ],
   "concurrency": 3,
   "sessionMinutes": 60,
   "approvalTtlMinutes": 1440,
   "maxRounds": 3,
   "backupRetention": 5,
-  "salesforce": { "orgs": ["example-readonly-alias"], "maxRows": 200 },
-  "pricing": { "inputPerMillion": 0, "cachedInputPerMillion": 0, "outputPerMillion": 0 }
+  "salesforce": {
+    "orgs": [
+      "example-readonly-alias"
+    ],
+    "maxRows": 200,
+    "credentialStatement": "org-credentials"
+  },
+  "pricing": {
+    "inputPerMillion": 0,
+    "cachedInputPerMillion": 0,
+    "outputPerMillion": 0
+  },
+  "postgres": {
+    "connections": {
+      "automation-db": {
+        "access": "select",
+        "description": "Data the automations read and write.",
+        "maxRows": 200
+      },
+      "secrets-db": {
+        "access": "internal",
+        "description": "Only the factory reads this; the agent cannot."
+      }
+    },
+    "statements": {
+      "org-credentials": {
+        "connection": "secrets-db",
+        "internal": true,
+        "description": "One row of sign-in details for the org alias in $1.",
+        "sql": "SELECT login_url, client_id, client_secret, username, password, security_token FROM your_schema.your_credentials_table WHERE alias = $1"
+      },
+      "open-runs": {
+        "connection": "automation-db",
+        "description": "Automation runs that have not finished, newest first.",
+        "params": [
+          "automation name"
+        ],
+        "sql": "SELECT id, started_at, status FROM your_schema.your_runs_table WHERE automation = $1 AND finished_at IS NULL ORDER BY started_at DESC"
+      },
+      "mark-run-reviewed": {
+        "connection": "automation-db",
+        "write": true,
+        "description": "Marks one run as reviewed.",
+        "params": [
+          "run id",
+          "reviewer"
+        ],
+        "sql": "UPDATE your_schema.your_runs_table SET reviewed_by = $2, reviewed_at = now() WHERE id = $1"
+      }
+    }
+  }
 }

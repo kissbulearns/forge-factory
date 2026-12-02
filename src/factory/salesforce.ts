@@ -2,9 +2,10 @@ import { spawn } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { parseEnv, userEnvPath } from '../core/env';
 import type { FactoryConfig } from './config';
+import { pgRun } from './postgres';
 import { redact, redactDeep } from './redact';
+import { aliasKey, forgetSecrets, secretVars } from './secrets';
 
 /**
  * Read-only Salesforce access for registered org aliases. Two ways to connect, chosen per alias:
@@ -12,7 +13,9 @@ import { redact, redactDeep } from './redact';
  *  - direct: credentials for the alias sit in the worker's secrets file (SF_<ALIAS>_...). The worker
  *    signs in over HTTPS (connected app or user name and password) and calls only the REST query and
  *    describe endpoints. No Salesforce CLI is needed.
- *  - cli: no credentials in the secrets file, so the Salesforce CLI's own auth store is used.
+ *  - direct, from PostgreSQL: no credentials in the secrets file, but salesforce.credentialStatement names a
+ *    statement that returns them for the alias. The factory runs it itself; the model never sees the row.
+ *  - cli: neither of the above, so the Salesforce CLI's own auth store is used.
  *
  * Either way the model passes an alias and gets rows back. There is no path from here to DML,
  * deploy, Apex, or a credential or token.
@@ -106,7 +109,7 @@ export interface OrgCredentials {
 /** Replaced in tests. */
 export const net = { fetch: (url: string, init?: RequestInit): Promise<Response> => fetch(url, init) };
 
-const envKey = (org: string): string => `SF_${org.toUpperCase().replace(/[^A-Z0-9]/g, '_')}_`;
+const envKey = (org: string): string => `SF_${aliasKey(org)}_`;
 const DEFAULT_HOSTS = ['.salesforce.com', '.force.com', '.salesforce.mil'];
 
 /** A sign-in or instance URL must be HTTPS on a Salesforce host, so credentials and tokens cannot be sent anywhere else. */
@@ -124,19 +127,9 @@ function checkHost(cfg: FactoryConfig, url: string, what: string): string {
   return u.origin;
 }
 
-let envCache: { file: string; mtime: number; vars: Record<string, string> } | undefined;
-
-/** Credentials for an alias from the worker's secrets file, or undefined when there are none (then the CLI is used). */
+/** Credentials for an alias from the worker's secrets file, or undefined when it has none. */
 export function credentialsFor(cfg: FactoryConfig, org: string): OrgCredentials | undefined {
-  const file = cfg.envFile ? cfg.envFile.replace(/^~(?=$|[\\/])/, os.homedir()) : userEnvPath();
-  let vars: Record<string, string> = {};
-  try {
-    const mtime = fs.statSync(file).mtimeMs;
-    if (envCache?.file !== file || envCache.mtime !== mtime) envCache = { file, mtime, vars: parseEnv(fs.readFileSync(file, 'utf8')) };
-    vars = envCache.vars;
-  } catch {
-    return undefined;
-  }
+  const vars = secretVars(cfg);
   const k = envKey(org);
   const c: OrgCredentials = {
     loginUrl: vars[`${k}LOGIN_URL`] || cfg.salesforce.loginUrls?.[org] || 'https://login.salesforce.com',
@@ -149,10 +142,35 @@ export function credentialsFor(cfg: FactoryConfig, org: string): OrgCredentials 
   return (c.clientId && c.clientSecret) || (c.username && c.password) ? c : undefined;
 }
 
+const fromDb = new Map<string, { c: OrgCredentials | undefined; at: number }>();
+
+/** Secrets file first; then the registered PostgreSQL statement, if any. Undefined means: use the CLI. */
+async function resolveCredentials(cfg: FactoryConfig, org: string, signal?: AbortSignal): Promise<OrgCredentials | undefined> {
+  const local = credentialsFor(cfg, org);
+  if (local || !cfg.salesforce.credentialStatement) return local;
+  const hit = fromDb.get(org);
+  if (hit && Date.now() - hit.at < 5 * 60_000) return hit.c;
+  const r = await pgRun(cfg, { statement: cfg.salesforce.credentialStatement, params: [org] }, 'factory', signal);
+  if (r.rows.length > 1) throw new Error(`The credential statement returned ${r.rows.length} rows for "${org}". It must return one.`);
+  const row = Object.fromEntries(Object.entries(r.rows[0] ?? {}).map(([k, v]) => [k.toLowerCase(), typeof v === 'string' && v.trim() ? v.trim() : undefined]));
+  const c: OrgCredentials = {
+    loginUrl: row.login_url || cfg.salesforce.loginUrls?.[org] || 'https://login.salesforce.com',
+    clientId: row.client_id,
+    clientSecret: row.client_secret,
+    username: row.username,
+    password: row.password,
+    securityToken: row.security_token,
+  };
+  const usable = (c.clientId && c.clientSecret) || (c.username && c.password) ? c : undefined;
+  if (!usable) throw new Error(`The credential statement returned no usable credentials for "${org}". It must return one row with the columns client_id and client_secret, or username and password (optionally login_url and security_token).`);
+  fromDb.set(org, { c: usable, at: Date.now() });
+  return usable;
+}
+
 /** How an alias will connect, without revealing anything about the credentials. */
-export function connectionMode(cfg: FactoryConfig, org: string): 'connected app (client credentials)' | 'connected app (user name and password)' | 'user name and password' | 'Salesforce CLI' {
+export function connectionMode(cfg: FactoryConfig, org: string): 'connected app (client credentials)' | 'connected app (user name and password)' | 'user name and password' | 'credentials from PostgreSQL' | 'Salesforce CLI' {
   const c = credentialsFor(cfg, org);
-  if (!c) return 'Salesforce CLI';
+  if (!c) return cfg.salesforce.credentialStatement ? 'credentials from PostgreSQL' : 'Salesforce CLI';
   if (c.clientId && c.clientSecret) return c.username && c.password ? 'connected app (user name and password)' : 'connected app (client credentials)';
   return 'user name and password';
 }
@@ -249,17 +267,18 @@ async function restGet(cfg: FactoryConfig, org: string, c: OrgCredentials, resou
 /** For tests and for an administrator who has just changed the secrets file. */
 export const forgetSessions = (): void => {
   sessions.clear();
-  envCache = undefined;
+  fromDb.clear();
+  forgetSecrets();
 };
 
 const NO_CONNECTION = (org: string, why: string): string =>
-  `No way to reach "${org}": ${why} An administrator can either add SF_${org.toUpperCase().replace(/[^A-Z0-9]/g, '_')}_... credentials to the worker's secrets file (see .env.example), or install the Salesforce CLI for the worker account and authorise the alias.`;
+  `No way to reach "${org}": ${why} An administrator can add SF_${aliasKey(org)}_... credentials to the worker's secrets file (see .env.example), register a credential statement on a PostgreSQL connection, or install the Salesforce CLI for the worker account and authorise the alias.`;
 
 export async function sfQuery(cfg: FactoryConfig, input: { org: unknown; soql: unknown; tooling?: boolean }, signal?: AbortSignal): Promise<{ org: string; soql: string; totalSize: number; records: unknown[]; via: string }> {
   if (cfg.demo) throw new Error('Salesforce is not reachable in demo mode.');
   const org = checkOrg(cfg, input.org);
   const soql = checkSoql(input.soql, cfg.salesforce.maxRows);
-  const creds = credentialsFor(cfg, org);
+  const creds = await resolveCredentials(cfg, org, signal);
   let result: any;
   if (creds) {
     result = await restGet(cfg, org, creds, `${input.tooling ? '/tooling' : ''}/query?q=${encodeURIComponent(soql)}`, signal);
@@ -283,7 +302,7 @@ export async function sfDescribe(cfg: FactoryConfig, input: { org: unknown; sobj
   if (cfg.demo) throw new Error('Salesforce is not reachable in demo mode.');
   const org = checkOrg(cfg, input.org);
   if (typeof input.sobject !== 'string' || !SOBJECT.test(input.sobject)) throw new Error('sobject must be an object API name.');
-  const creds = credentialsFor(cfg, org);
+  const creds = await resolveCredentials(cfg, org, signal);
   let r: any;
   if (creds) r = await restGet(cfg, org, creds, `/sobjects/${input.sobject}/describe`, signal);
   else {

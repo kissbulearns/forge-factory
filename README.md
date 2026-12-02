@@ -5,8 +5,8 @@ laptop; it inventories what the server hosts, learns the codebases you point it 
 requests through a fixed line — **intake → spec → build → gate → review → approval → publish** — with a
 verified backup before every publish and a rollback after it.
 
-It is a stand-alone project: Node.js 20+, no runtime dependencies, one bundled server file and a
-static web UI.
+It is a stand-alone project: Node.js 20+, one bundled server file and a static web UI. Nothing is
+installed at run time; the build bundles its few libraries (the `pg` PostgreSQL client among them).
 
 > **Status: 0.1, a working first version.** The whole line has been exercised end to end in demo
 > mode on macOS. The Windows-only parts (the PowerShell inventory, IIS paths, the install script),
@@ -81,8 +81,48 @@ Register each org as an alias under `salesforce.orgs`. The worker then picks a c
 So the Salesforce CLI is optional. Credentials live only in the worker's secrets file (the `envFile`,
 see `.env.example`), never in `factory.config.json`, the catalog, a skill or the model's context. Use
 a dedicated read-only integration user: the factory only sends `SELECT` and describe, but the user's
-own permissions are the real limit on what can be read. Reading credentials from a database table is
-not built yet.
+own permissions are the real limit on what can be read.
+
+If your org credentials are kept in a PostgreSQL table instead, set `salesforce.credentialStatement`
+to a named statement (below) that returns one row for the alias in `$1`, with the columns
+`client_id` and `client_secret`, or `username` and `password`, and optionally `login_url` and
+`security_token`. Mark that statement `internal` and put it on an `internal` connection: the factory
+runs it itself and the agent can neither call it nor see the row. The values must be stored in a form
+the query returns as plain text; the factory does not decrypt anything.
+
+### Connecting to PostgreSQL
+
+Table names and SQL stay on your server, in `factory.config.json`; none are in this repository.
+
+```json
+"postgres": {
+  "connections": {
+    "automation-db": { "access": "select", "description": "Data the automations read and write." },
+    "secrets-db":    { "access": "internal" }
+  },
+  "statements": {
+    "open-runs":         { "connection": "automation-db", "params": ["automation name"], "sql": "SELECT ... WHERE automation = $1" },
+    "mark-run-reviewed": { "connection": "automation-db", "write": true, "params": ["run id", "reviewer"], "sql": "UPDATE ... WHERE id = $1" },
+    "org-credentials":   { "connection": "secrets-db", "internal": true, "sql": "SELECT ... WHERE alias = $1" }
+  }
+}
+```
+
+| Connection `access` | What the agent can do |
+|---|---|
+| `internal` | Nothing. Only the factory uses it. |
+| `named` | Run the named statements registered for it. |
+| `select` | Named statements, plus list tables, describe a table, and ad-hoc `SELECT` in a read-only transaction with a row cap and time limit. |
+
+- The agent can never write free-form SQL that changes data. A change is always a named statement
+  marked `"write": true`, run with parameters, after a developer approves the exact statement and values.
+- Values in columns whose names look like credentials are redacted before the agent sees them.
+- Connection details go in the worker's secrets file as `PG_<NAME>_URL` (or host, database, user,
+  password); see `.env.example`.
+- The database role is the real boundary. Give each connection a role with only the grants it needs,
+  and keep the credentials table on its own `internal` connection with its own role.
+- The *Automation database* skill template is where the agent records the layout and which statement
+  to use when, so later jobs do not rediscover it.
 
 ### Roles
 
@@ -124,8 +164,8 @@ Known limits you should weigh before real use:
 
 ## Not built yet
 
-- PostgreSQL adapter, and an adapter for an external requirements/ticketing application. The local
-  `Requirements` and `Tracker` stores in `src/factory/jobs.ts` are the seam for both.
+- An adapter for an external requirements/ticketing application. The local `Requirements` and
+  `Tracker` stores in `src/factory/jobs.ts` are the seam for it (they could be backed by PostgreSQL).
 - Scaffolding brand-new tools from templates.
 - Controlled app-pool recycle for dedicated pools; remote (other-server) deployment.
 - Certificate provisioning, single sign-on.

@@ -7,6 +7,7 @@ import type { FactoryConfig } from './config';
 import { deployments, healthCheck, listSnapshots } from './deploy';
 import { analyse, collect, latestInventory, saveInventory, summarise } from './inventory';
 import type { Job, JobStore } from './jobs';
+import { pgDescribe, pgRun, pgSelect, statement } from './postgres';
 import { sfDescribe, sfQuery } from './salesforce';
 import type { Skills } from './skills';
 import type { Store } from './store';
@@ -237,4 +238,70 @@ const sfQueryTool: Tool = {
   },
 };
 
-export const FACTORY_TOOLS: Tool[] = [catalogList, catalogGet, appStatus, getInventory, useSkill, saveSkill, saveProfile, sfDescribeTool, sfQueryTool];
+const PURPOSE = { type: 'string', description: 'Why you need it, for the audit record.' };
+
+const pgDescribeTool: Tool = {
+  name: 'pg_describe',
+  kind: 'read',
+  description: 'List the tables of a registered PostgreSQL connection, or, with table, the columns, keys and foreign keys of one table. Read-only. Only for connections that allow ad-hoc reads.',
+  parameters: obj({ connection: { type: 'string', description: 'Registered connection name.' }, schema: { type: 'string' }, table: { type: 'string' }, purpose: PURPOSE }, ['connection', 'purpose']),
+  title: (a) => ({ title: a.table ? `Describe table ${a.table}` : 'List database tables', detail: `connection ${a.connection ?? ''}` }),
+  async run(a, ctx) {
+    const x = ext(ctx);
+    const r = await pgDescribe(x.cfg, a, ctx.signal);
+    x.audit.record(x.job.owner, 'postgres.describe', { target: `${a.connection}:${a.table ?? '*'}`, correlationId: x.job.id, detail: { purpose: String(a.purpose ?? '') } });
+    return { result: truncateMiddle(JSON.stringify(r), 60_000), display: a.table ? `${(r.columns as unknown[]).length} columns` : `${(r.tables as unknown[]).length} tables` };
+  },
+};
+
+const pgQueryTool: Tool = {
+  name: 'pg_query',
+  kind: 'read',
+  description: 'Run one SELECT against a registered PostgreSQL connection that allows ad-hoc reads. It runs in a read-only transaction with a row cap and a time limit; values in columns that look like credentials come back redacted. Name the columns you need and filter narrowly.',
+  parameters: obj({ connection: { type: 'string' }, sql: { type: 'string', description: 'A single SELECT or WITH ... SELECT. No comments, no second statement.' }, purpose: PURPOSE }, ['connection', 'sql', 'purpose']),
+  title: (a) => ({ title: 'Query PostgreSQL', detail: `${a.connection ?? ''}: ${String(a.sql ?? '').slice(0, 200)}` }),
+  async run(a, ctx) {
+    const x = ext(ctx);
+    const r = await pgSelect(x.cfg, a, ctx.signal);
+    const file = evidence(ctx, 'pg-query', { purpose: a.purpose, ...r });
+    x.audit.record(x.job.owner, 'postgres.query', { target: r.connection, correlationId: x.job.id, detail: { purpose: String(a.purpose ?? ''), sql: r.sql.slice(0, 1000), rows: r.rowCount, truncated: r.truncated, evidence: file } });
+    return { result: `${r.rowCount} row(s)${r.truncated ? ' (more exist; the row cap was reached — narrow the query)' : ''}.\n${truncateMiddle(JSON.stringify(r.rows), 80_000)}`, display: `${r.rowCount} rows · evidence ${file}` };
+  },
+};
+
+const pgRunTool: Tool = {
+  name: 'pg_run',
+  kind: 'read',
+  description: 'Run a named read statement that an administrator registered for a PostgreSQL connection. The names, what each returns and its parameters are listed in your context.',
+  parameters: obj({ statement: { type: 'string' }, params: { type: 'array', description: 'Values for $1, $2 ... in order.', items: { type: ['string', 'number', 'boolean', 'null'] } }, purpose: PURPOSE }, ['statement', 'purpose']),
+  title: (a) => ({ title: `Run statement ${a.statement ?? ''}`, detail: Array.isArray(a.params) && a.params.length ? `params: ${JSON.stringify(a.params).slice(0, 200)}` : undefined }),
+  async run(a, ctx) {
+    const x = ext(ctx);
+    const r = await pgRun(x.cfg, a, 'model-read', ctx.signal);
+    const file = evidence(ctx, 'pg-run', { purpose: a.purpose, params: a.params ?? [], ...r });
+    x.audit.record(x.job.owner, 'postgres.run', { target: `${r.connection}:${r.statement}`, correlationId: x.job.id, detail: { purpose: String(a.purpose ?? ''), params: a.params ?? [], rows: r.rowCount, evidence: file } });
+    return { result: `${r.rowCount} row(s)${r.truncated ? ' (row cap reached)' : ''}.\n${truncateMiddle(JSON.stringify(r.rows), 80_000)}`, display: `${r.rowCount} rows · evidence ${file}` };
+  },
+};
+
+const pgWriteTool: Tool = {
+  name: 'pg_write',
+  kind: 'write',
+  description: 'Run a named WRITE statement that an administrator registered for a PostgreSQL connection. An operator sees the statement and your parameters and must approve before it runs. It runs in one transaction and reports how many rows it changed. There is no other way to change data in a database.',
+  parameters: obj({ statement: { type: 'string' }, params: { type: 'array', description: 'Values for $1, $2 ... in order.', items: { type: ['string', 'number', 'boolean', 'null'] } }, purpose: { type: 'string', description: 'What this change is for, shown to the approver and recorded.' } }, ['statement', 'purpose']),
+  title: (a) => ({ title: `Change data: ${a.statement ?? ''}`, detail: String(a.purpose ?? '').slice(0, 200) }),
+  async run(a, ctx) {
+    const x = ext(ctx);
+    const { name, s } = statement(x.cfg, a.statement);
+    if (s.internal || x.cfg.postgres?.connections?.[s.connection]?.access === 'internal') throw new Error(`No named statement "${name}".`);
+    if (!s.write) throw new Error(`"${name}" only reads. Use pg_run.`);
+    const params = Array.isArray(a.params) ? a.params : [];
+    ctx.update({ output: `Connection: ${s.connection}\nStatement: ${name}${s.description ? ` — ${s.description}` : ''}\n\n${s.sql}\n\nParameters:\n${params.map((p: unknown, i: number) => `  $${i + 1}${s.params?.[i] ? ` (${s.params[i]})` : ''} = ${JSON.stringify(p)}`).join('\n') || '  none'}` });
+    await ctx.approve({ kind: 'command', danger: true, reason: `Changes data in the database "${s.connection}". ${String(a.purpose ?? '')}`.slice(0, 400) });
+    const r = await pgRun(x.cfg, { statement: name, params }, 'model-write', ctx.signal);
+    x.audit.record(x.job.owner, 'postgres.write', { target: `${r.connection}:${r.statement}`, correlationId: x.job.id, detail: { purpose: String(a.purpose ?? ''), params, rowsChanged: r.rowCount } });
+    return { result: `Committed. ${r.rowCount} row(s) changed.${r.rows.length ? `\nReturned: ${truncateMiddle(JSON.stringify(r.rows), 20_000)}` : ''}`, display: `${r.rowCount} rows changed` };
+  },
+};
+
+export const FACTORY_TOOLS: Tool[] = [catalogList, catalogGet, appStatus, getInventory, useSkill, saveSkill, saveProfile, sfDescribeTool, sfQueryTool, pgDescribeTool, pgQueryTool, pgRunTool, pgWriteTool];

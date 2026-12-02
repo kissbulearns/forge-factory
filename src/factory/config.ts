@@ -18,8 +18,13 @@ export interface FactoryConfig {
   /** Build/review rounds before a change request is handed to a person. */
   maxRounds: number;
   backupRetention: number;
-  /** orgs: registered aliases. loginUrls: sign-in address per alias (My Domain). extraHosts: further host suffixes, each starting with a dot. */
-  salesforce: { orgs: string[]; maxRows: number; apiVersion?: string; loginUrls?: Record<string, string>; extraHosts?: string[] };
+  /**
+   * orgs: registered aliases. loginUrls: sign-in address per alias (My Domain). extraHosts: further host suffixes, each starting with a dot.
+   * credentialStatement: a named PostgreSQL statement that returns one row of credentials for the alias passed as $1.
+   */
+  salesforce: { orgs: string[]; maxRows: number; apiVersion?: string; loginUrls?: Record<string, string>; extraHosts?: string[]; credentialStatement?: string };
+  /** Registered databases and the named statements that may run on them. Connection details are in the worker's secrets file. */
+  postgres?: { connections?: Record<string, import('./postgres').PgConnection>; statements?: Record<string, import('./postgres').PgStatement> };
   inventory: { excludeTaskPaths: string[]; excludeTaskNames: string[] };
   pricing: { inputPerMillion: number; cachedInputPerMillion: number; outputPerMillion: number };
   model: { maxCompletionTokens: number; reasoningEffort: string; contextWindow: number };
