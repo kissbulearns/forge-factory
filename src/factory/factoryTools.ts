@@ -1,0 +1,240 @@
+import * as fs from 'node:fs';
+import type { Tool, ToolContext } from '../core/tools';
+import { truncateMiddle } from '../core/tools';
+import type { Audit } from './audit';
+import { Catalog, describeApp } from './catalog';
+import type { FactoryConfig } from './config';
+import { deployments, healthCheck, listSnapshots } from './deploy';
+import { analyse, collect, latestInventory, saveInventory, summarise } from './inventory';
+import type { Job, JobStore } from './jobs';
+import { sfDescribe, sfQuery } from './salesforce';
+import type { Skills } from './skills';
+import type { Store } from './store';
+
+/** What the worker hands to every factory tool through ctx.ext. */
+export interface FactoryExt {
+  cfg: FactoryConfig;
+  store: Store;
+  catalog: Catalog;
+  skills: Skills;
+  jobs: JobStore;
+  job: Job;
+  audit: Audit;
+  /** Whether the job's owner may see this application. */
+  canSee(appId: string): boolean;
+}
+
+const ext = (ctx: ToolContext): FactoryExt => ctx.ext as FactoryExt;
+const obj = (properties: Record<string, unknown>, required: string[] = []) => ({ type: 'object', properties, required, additionalProperties: false });
+
+const catalogList: Tool = {
+  name: 'catalog_list',
+  kind: 'read',
+  description: 'List the applications in the catalog: ID, name, type, environment, whether an administrator has approved the entry, and its source and published folders. This is the authority on what the factory manages.',
+  parameters: obj({}),
+  title: () => ({ title: 'Read application catalog' }),
+  async run(_a, ctx) {
+    const x = ext(ctx);
+    const apps = x.catalog.all().filter((a) => x.canSee(a.id));
+    if (!apps.length) return { result: 'The catalog is empty. Nothing is managed yet. Run an inventory and approve entries on the Catalog page.', display: 'empty' };
+    return { result: apps.map(describeApp).join('\n\n'), display: `${apps.length} application${apps.length === 1 ? '' : 's'}` };
+  },
+};
+
+const catalogGet: Tool = {
+  name: 'catalog_get',
+  kind: 'read',
+  description: 'Read one catalog entry in full, with the application profile recorded by an earlier analysis if there is one.',
+  parameters: obj({ app_id: { type: 'string' } }, ['app_id']),
+  title: (a) => ({ title: `Read catalog entry ${a.app_id ?? ''}` }),
+  async run(a, ctx) {
+    const x = ext(ctx);
+    const app = x.catalog.get(String(a.app_id));
+    if (!app || !x.canSee(app.id)) throw new Error(`No application "${a.app_id}" in the catalog. Use catalog_list for the IDs.`);
+    const profile = x.catalog.profile(app.id);
+    return {
+      result: `${describeApp(app)}\n\nFull entry:\n${JSON.stringify({ ...app, suggested: undefined }, null, 1)}${profile ? `\n\n# Application profile (recorded by an earlier analysis; verify what you rely on)\n${truncateMiddle(profile, 30_000)}` : '\n\nNo application profile yet.'}`,
+      display: app.name,
+    };
+  },
+};
+
+const appStatus: Tool = {
+  name: 'app_status',
+  kind: 'read',
+  description: 'Current status of a catalogued application: whether its folders exist, a live health check if one is configured, recent deployments, and available backup snapshots. Reads only.',
+  parameters: obj({ app_id: { type: 'string' } }, ['app_id']),
+  title: (a) => ({ title: `Check status of ${a.app_id ?? ''}` }),
+  async run(a, ctx) {
+    const x = ext(ctx);
+    const app = x.catalog.get(String(a.app_id));
+    if (!app || !x.canSee(app.id)) throw new Error(`No application "${a.app_id}" in the catalog.`);
+    return { result: JSON.stringify(await statusOf(x.store, app, latestInventory(x.store)), null, 1), display: app.name };
+  },
+};
+
+export async function statusOf(store: Store, app: NonNullable<ReturnType<Catalog['get']>>, inv: ReturnType<typeof latestInventory>) {
+  const site = inv?.sites.find((s) => s.catalogId === app.id || (app.iis?.site === s.site && (app.iis.application ?? '/') === s.application));
+  const tasks = inv?.tasks.filter((t) => t.catalogId === app.id || app.tasks?.some((x) => x.name.toLowerCase() === t.name.toLowerCase())) ?? [];
+  return {
+    app: app.id,
+    environment: app.environment,
+    catalogStatus: app.status,
+    sourceFolder: app.sourcePath ? { path: app.sourcePath, exists: fs.existsSync(app.sourcePath) } : 'unmapped',
+    publishedFolder: app.publishedPath ? { path: app.publishedPath, exists: fs.existsSync(app.publishedPath) } : 'unmapped',
+    health: await healthCheck(app),
+    iis: site ? { site: site.site, application: site.application, state: site.state, appPool: site.appPool, appPoolState: site.appPoolState, appPoolSharedWith: site.appPoolSharedWith, asOf: inv!.collectedAt } : app.iis?.site ? 'In the catalog, but not seen in the last inventory.' : undefined,
+    scheduledTasks: tasks.map((t) => ({ name: t.name, state: t.state, lastRunTime: t.lastRunTime, lastResult: t.lastResult, nextRunTime: t.nextRunTime, asOf: inv!.collectedAt })),
+    inventoryIsSample: inv?.sample || undefined,
+    lastDeployments: deployments(store, app.id).slice(0, 5).map((d) => ({ at: d.at, action: d.action, by: d.by, outcome: d.outcome, job: d.jobId, snapshot: d.snapshotId, filesAdded: d.added.length, filesChanged: d.changed.length })),
+    backups: listSnapshots(store, app).slice(0, 10).map((s) => ({ id: s.id, createdAt: s.createdAt, files: s.files.length, verified: s.verified, job: s.jobId })),
+  };
+}
+
+const getInventory: Tool = {
+  name: 'get_inventory',
+  kind: 'read',
+  description: 'The server inventory: IIS sites, applications, bindings, folders and app pools, and non-system scheduled tasks, each marked with its catalog entry or UNMAPPED. Returns the last stored scan; set refresh to true to scan now. The scan is read-only.',
+  parameters: obj({ refresh: { type: 'boolean', description: 'Scan the server now instead of using the stored result.' } }),
+  title: (a) => ({ title: a.refresh ? 'Scan server inventory' : 'Read server inventory' }),
+  async run(a, ctx) {
+    const x = ext(ctx);
+    let inv = a.refresh ? undefined : latestInventory(x.store);
+    if (!inv) {
+      const { raw, sample } = await collect(x.cfg, (text) => ctx.update({ progress: text }), ctx.signal);
+      inv = analyse(raw, x.cfg, x.catalog.all(), sample);
+      saveInventory(x.store, inv);
+      x.audit.record(x.job.owner, 'inventory.scan', { correlationId: x.job.id, detail: { inventory: inv.id, sites: inv.sites.length, tasks: inv.tasks.length, sample } });
+    }
+    return { result: summarise(inv), display: summarise(inv).split('\n')[0].replace('SUMMARY: ', '') };
+  },
+};
+
+const useSkill: Tool = {
+  name: 'use_skill',
+  kind: 'read',
+  description: 'Load a skill from the library: its documented schema, procedures and proven queries. Pass file to read one of the skill\'s attached files.',
+  parameters: obj({ id: { type: 'string', description: 'Skill ID from the skills index.' }, file: { type: 'string', description: 'Attached file to read, for example queries.soql.' } }, ['id']),
+  title: (a) => ({ title: `Use skill ${a.id ?? ''}`, detail: a.file }),
+  async run(a, ctx) {
+    const x = ext(ctx);
+    const skill = x.skills.get(String(a.id));
+    if (!skill) throw new Error(`No skill "${a.id}". Available: ${x.skills.list().map((s) => s.slug).join(', ') || 'none'}.`);
+    if (a.file) {
+      const text = x.skills.readFile(skill.slug, String(a.file));
+      if (text === undefined) throw new Error(`Skill ${skill.slug} has no file "${a.file}". Files: ${skill.files.join(', ') || 'none'}.`);
+      return { result: truncateMiddle(text, 60_000), display: `${skill.slug}/${a.file}` };
+    }
+    return {
+      result: `# Skill: ${skill.name} [${skill.status}]\n${skill.description}\nLast updated ${skill.updatedAt || 'unknown'} by ${skill.updatedBy || 'unknown'}.${skill.files.length ? `\nAttached files (read with use_skill and file): ${skill.files.join(', ')}` : ''}\n\n${truncateMiddle(skill.body, 60_000)}`,
+      display: `${skill.name} · ${skill.status}`,
+    };
+  },
+};
+
+const saveSkill: Tool = {
+  name: 'save_skill',
+  kind: 'meta',
+  description: 'Create or update a skill in the library so later jobs can reuse what this one established: a schema with exact object and field names, queries that ran successfully, a procedure, pitfalls. Send the complete body each time (it replaces the old one). Set verified true only if every name and query in it was confirmed against the live system in this job, and say in the body how and when. Never include credentials, tokens or personal data. Needs operator approval.',
+  parameters: obj(
+    {
+      id: { type: 'string', description: 'Existing skill ID to update, or a short new ID such as case-management.' },
+      name: { type: 'string' },
+      description: { type: 'string', description: 'One or two sentences on what the skill covers and when to use it. This is what a later job sees in the index.' },
+      tags: { type: 'array', items: { type: 'string' } },
+      body: { type: 'string', description: 'Markdown.' },
+      files: { type: 'array', description: 'Attached files, for example queries.soql or schema.md.', items: obj({ name: { type: 'string' }, content: { type: 'string' } }, ['name', 'content']) },
+      verified: { type: 'boolean' },
+    },
+    ['id', 'name', 'description', 'body'],
+  ),
+  title: (a) => ({ title: `Save skill ${a.id ?? ''}`, detail: a.name }),
+  async run(a, ctx) {
+    const x = ext(ctx);
+    const files: Record<string, string> = {};
+    for (const f of Array.isArray(a.files) ? a.files : []) files[String(f.name)] = String(f.content ?? '');
+    const preview = `${a.description}\n\n${String(a.body ?? '')}${Object.keys(files).length ? `\n\nFiles: ${Object.keys(files).join(', ')}` : ''}`;
+    ctx.update({ diff: preview.split('\n').slice(0, 300).map((l) => `+${l}`).join('\n') });
+    await ctx.approve({ kind: 'skill', reason: 'Adds reusable knowledge that every later job will see.' });
+    const skill = x.skills.save(String(a.id), { name: String(a.name), description: String(a.description), body: String(a.body), tags: Array.isArray(a.tags) ? a.tags.map(String) : [], status: a.verified ? 'verified' : 'template', files }, `${x.job.owner} via ${x.job.id}`);
+    x.audit.record(x.job.owner, 'skill.save', { target: skill.slug, correlationId: x.job.id, detail: { status: skill.status, files: skill.files } });
+    return { result: `Saved skill ${skill.slug} [${skill.status}].`, display: `${skill.slug} · ${skill.status}` };
+  },
+};
+
+const saveProfile: Tool = {
+  name: 'save_app_profile',
+  kind: 'meta',
+  description: 'Record what you learned about a catalogued application\'s codebase so later jobs start from it: purpose, stack and versions, entry points, layout, configuration (names only, never values), how it is built, tested and run, external systems it talks to, deployment shape, and risks. Send the complete profile; it replaces the previous one. You may also suggest catalog values (type, build and test commands, artifact folder, health-check URL); suggestions are shown to the operator and take effect only if they accept them.',
+  parameters: obj(
+    {
+      app_id: { type: 'string' },
+      profile: { type: 'string', description: 'Markdown. Cite file paths for what you state.' },
+      suggested: obj({
+        type: { type: 'string', enum: ['python-iis', 'python-batch', 'dotnet-iis', 'salesforce', 'other'] },
+        buildCommands: { type: 'array', items: { type: 'string' } },
+        testCommands: { type: 'array', items: { type: 'string' } },
+        artifactDir: { type: 'string' },
+        healthCheckUrl: { type: 'string' },
+        notes: { type: 'string' },
+      }),
+    },
+    ['app_id', 'profile'],
+  ),
+  title: (a) => ({ title: `Save application profile for ${a.app_id ?? ''}` }),
+  async run(a, ctx) {
+    const x = ext(ctx);
+    const app = x.catalog.get(String(a.app_id));
+    if (!app || !x.canSee(app.id)) throw new Error(`No application "${a.app_id}" in the catalog.`);
+    const text = String(a.profile ?? '').trim();
+    if (text.length < 200) throw new Error('The profile is too short to be useful. Record what you actually found, with file paths.');
+    if (text.length > 120_000) throw new Error('The profile is too long. Keep it to what a later job needs.');
+    x.catalog.saveProfile(app.id, `<!-- Recorded by ${x.job.id} on ${new Date().toISOString()} -->\n${text}\n`);
+    if (a.suggested && typeof a.suggested === 'object') x.catalog.setSuggested(app.id, { ...a.suggested, fromJob: x.job.id });
+    x.audit.record(x.job.owner, 'catalog.profile', { target: app.id, correlationId: x.job.id });
+    return { result: `Profile saved for ${app.id}.${a.suggested ? ' The suggested catalog values are waiting for the operator on the Catalog page.' : ''}`, display: `${text.length} characters` };
+  },
+};
+
+function evidence(ctx: ToolContext, kind: string, record: unknown): string {
+  const x = ext(ctx);
+  const name = `evidence-${kind}-${Date.now().toString(36)}.json`;
+  x.jobs.writeFile(x.job.id, name, JSON.stringify(record, null, 1));
+  return name;
+}
+
+const sfDescribeTool: Tool = {
+  name: 'sf_describe',
+  kind: 'read',
+  description: 'Describe a Salesforce object in a registered org: fields with type, references and picklist values, child relationships and record types. Read-only.',
+  parameters: obj({ org: { type: 'string', description: 'Registered org alias.' }, sobject: { type: 'string', description: 'Object API name.' }, purpose: { type: 'string', description: 'Why you need it, for the audit record.' } }, ['org', 'sobject', 'purpose']),
+  title: (a) => ({ title: `Describe ${a.sobject ?? ''}`, detail: `org ${a.org ?? ''}` }),
+  async run(a, ctx) {
+    const x = ext(ctx);
+    const r = await sfDescribe(x.cfg, a, ctx.signal);
+    const file = evidence(ctx, 'describe', { purpose: a.purpose, ...r });
+    x.audit.record(x.job.owner, 'salesforce.describe', { target: `${a.org}:${a.sobject}`, correlationId: x.job.id, detail: { purpose: String(a.purpose ?? ''), evidence: file } });
+    return { result: truncateMiddle(JSON.stringify(r), 80_000), display: `${(r.fields as unknown[]).length} fields · evidence ${file}` };
+  },
+};
+
+const sfQueryTool: Tool = {
+  name: 'sf_query',
+  kind: 'read',
+  description: 'Run one read-only SOQL SELECT against a registered org. A LIMIT is added if you leave it out, and a LIMIT above the row cap is refused. Set tooling true for metadata objects such as CustomField, ValidationRule or ApexClass.',
+  parameters: obj({ org: { type: 'string' }, soql: { type: 'string' }, tooling: { type: 'boolean' }, purpose: { type: 'string', description: 'Why you need it, for the audit record.' } }, ['org', 'soql', 'purpose']),
+  title: (a) => ({ title: 'Query Salesforce', detail: `${a.org ?? ''}: ${String(a.soql ?? '').slice(0, 200)}` }),
+  async run(a, ctx) {
+    const x = ext(ctx);
+    const r = await sfQuery(x.cfg, a, ctx.signal);
+    const fields = /^select\s+([\s\S]+?)\s+from\s/i.exec(r.soql)?.[1].slice(0, 800) ?? '';
+    const file = evidence(ctx, 'query', { purpose: a.purpose, ...r });
+    x.audit.record(x.job.owner, 'salesforce.query', { target: String(a.org), correlationId: x.job.id, detail: { purpose: String(a.purpose ?? ''), fields, rows: r.records.length, totalSize: r.totalSize, evidence: file } });
+    return {
+      result: `${r.records.length} row(s) returned of ${r.totalSize} matching. Query run: ${r.soql}\n${truncateMiddle(JSON.stringify(r.records), 80_000)}`,
+      display: `${r.records.length} rows · evidence ${file}`,
+    };
+  },
+};
+
+export const FACTORY_TOOLS: Tool[] = [catalogList, catalogGet, appStatus, getInventory, useSkill, saveSkill, saveProfile, sfDescribeTool, sfQueryTool];

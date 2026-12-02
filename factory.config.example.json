@@ -1,0 +1,15 @@
+{
+  "dataDir": "D:\\ForgeFactory\\data",
+  "host": "127.0.0.1",
+  "port": 8787,
+  "tls": { "pfx": "D:\\ForgeFactory\\certs\\factory.pfx", "passphraseEnv": "FORGE_FACTORY_PFX_PASSPHRASE" },
+  "envFile": "D:\\ForgeFactory\\secrets\\.env",
+  "allowedRoots": ["D:\\Apps", "D:\\Source"],
+  "concurrency": 3,
+  "sessionMinutes": 60,
+  "approvalTtlMinutes": 1440,
+  "maxRounds": 3,
+  "backupRetention": 5,
+  "salesforce": { "orgs": ["example-readonly-alias"], "maxRows": 200 },
+  "pricing": { "inputPerMillion": 0, "cachedInputPerMillion": 0, "outputPerMillion": 0 }
+}
