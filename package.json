@@ -1,6 +1,6 @@
 {
   "name": "forge-factory",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "A server-hosted software factory: a browser control plane and a durable agent worker that inventory, maintain, build and publish approved applications on a Windows server.",
   "private": true,
   "license": "Apache-2.0",
