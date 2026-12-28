@@ -428,6 +428,7 @@ const runCommand: Tool = {
     const command = String(a.command ?? '').trim();
     const cls = classifyCommand(command, { orgWrites: ctx.policy.orgWrites });
     if (cls.level === 'blocked') throw new GuardError(cls.reason ?? 'This command is not allowed.');
+    if (cls.level === 'danger' && ctx.policy.refuseDangerCommands) throw new GuardError(`Refused without asking: ${cls.reason ?? 'this command is classed as dangerous'}. Find another way, or report what you needed.`);
     if ((ctx.readOnly || ctx.policy.shell === 'readonly') && cls.level !== 'safe') {
       throw new GuardError('Only read-only commands can run here. Report the command you wanted so the operator can decide.');
     }

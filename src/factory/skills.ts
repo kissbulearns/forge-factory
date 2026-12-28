@@ -1,5 +1,6 @@
 import * as fs from 'node:fs';
 import { isSafeId, now, slugify, Store, writeAtomic } from './store';
+import { APP_CSS, BASE_HTML, STYLE_SKILL_BODY } from './webAppStyle';
 
 export interface SkillMeta {
   slug: string;
@@ -16,7 +17,7 @@ export interface Skill extends SkillMeta {
   body: string;
 }
 
-const FILE_NAME = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,60}\.(md|soql|sql|json|txt|csv|yaml|yml)$/;
+const FILE_NAME = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,60}\.(md|soql|sql|json|txt|csv|yaml|yml|css|html)$/;
 
 function parse(slug: string, text: string, files: string[]): Skill {
   const m = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?/.exec(text);
@@ -43,10 +44,19 @@ const oneLine = (s: string): string => s.replace(/[\r\n]+/g, ' ').trim();
 /** The skills library: reusable, documented knowledge the agent loads on demand. */
 export class Skills {
   constructor(private readonly store: Store) {
-    if (!store.exists('skills')) {
-      store.dir('skills');
-      for (const s of SEED) this.save(s.slug, { ...s, files: s.files }, 'factory');
+    // Each built-in skill is added once; one an operator deletes stays deleted.
+    const fresh = !store.exists('skills');
+    store.dir('skills');
+    const marker = store.p('skills', '.seeded.json');
+    let seeded: string[] = fresh ? [] : ['financial-services-app', 'service-cloud-case-management', 'automation-database'];
+    try {
+      seeded = JSON.parse(fs.readFileSync(marker, 'utf8'));
+    } catch {
+      // first run of this version
     }
+    const todo = SEED.filter((s) => !seeded.includes(s.slug));
+    for (const s of todo) if (!this.get(s.slug)) this.save(s.slug, { ...s, files: s.files }, 'factory');
+    if (todo.length || fresh) writeAtomic(marker, JSON.stringify([...seeded, ...todo.map((s) => s.slug)]));
   }
 
   list(): SkillMeta[] {
@@ -129,7 +139,16 @@ export class Skills {
 const TEMPLATE_NOTE =
   '> **Template.** Nothing below has been checked against a live system. Object and field names are placeholders to be replaced. Ask Forge to "verify and complete this skill against <org alias>"; it will describe the objects, test the queries and save the verified version.';
 
-const SEED: Array<{ slug: string; name: string; description: string; tags: string[]; body: string; files: Record<string, string> }> = [
+const SEED: Array<{ slug: string; name: string; description: string; tags: string[]; status?: string; body: string; files: Record<string, string> }> = [
+  {
+    slug: 'web-app-style',
+    name: 'Web app house style',
+    description: 'The mandatory look and structure for every web page the factory builds: a self-contained modern stylesheet (light and dark), a base page template, and rules for tables, buttons, status and long-running fetches. Load it before building or changing any web UI.',
+    tags: ['web', 'ui', 'css', 'flask', 'style'],
+    status: 'verified',
+    body: STYLE_SKILL_BODY,
+    files: { 'app.css': APP_CSS, 'base.html': BASE_HTML },
+  },
   {
     slug: 'financial-services-app',
     name: 'Financial Services App',

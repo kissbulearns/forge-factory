@@ -89,16 +89,46 @@ export class Voice {
   cancel(): void {
     this.buffers.clear();
     this.queue = 0;
-    if (this.supported) speechSynthesis.cancel();
+    this.paused = false;
+    if (this.supported) {
+      // Cancelling while paused leaves Chrome and Edge paused, and every later reply would queue silently.
+      if (speechSynthesis.paused) speechSynthesis.resume();
+      speechSynthesis.cancel();
+    }
     if (this.speaking) {
       this.speaking = false;
       this.onState(false);
     }
   }
 
+  paused = false;
+
+  /** Pauses mid-sentence; resume() carries on from there. Some online voices ignore pause, so Stop is always offered too. */
+  pause(): void {
+    if (!this.supported || !this.speaking || this.paused) return;
+    speechSynthesis.pause();
+    this.paused = true;
+    this.onState(true);
+  }
+
+  resume(): void {
+    if (!this.supported || !this.paused) return;
+    speechSynthesis.resume();
+    this.paused = false;
+    this.onState(true);
+  }
+
+  /** Stops this reply for good: what is queued is dropped, and the rest of a streaming reply is not spoken either. */
+  stop(): void {
+    this.muted = new Set([...this.muted, ...this.buffers.keys()]);
+    this.cancel();
+  }
+
+  private muted = new Set<string>();
+
   /** Streamed text for one reply. Complete sentences are spoken as they arrive. */
   feed(id: string, delta: string): void {
-    if (!this.enabled || !this.supported) return;
+    if (!this.enabled || !this.supported || this.muted.has(id)) return;
     const b = this.buffers.get(id) ?? { text: '', said: 0, spoken: 0 };
     b.text += delta;
     this.buffers.set(id, b);
@@ -107,7 +137,7 @@ export class Voice {
 
   /** The reply is complete. Speaks whatever is left (or all of it, if nothing was streamed). */
   finish(id: string, full: string): void {
-    if (!this.enabled || !this.supported) return;
+    if (!this.enabled || !this.supported || this.muted.has(id)) return;
     const b = this.buffers.get(id) ?? { text: '', said: 0, spoken: 0 };
     b.text = full;
     this.drain(b, true);
@@ -156,12 +186,20 @@ export class Voice {
       this.queue = Math.max(0, this.queue - 1);
       if (this.queue === 0 && this.speaking) {
         this.speaking = false;
+        this.paused = false;
         this.onState(false);
       }
     };
     u.onend = end;
     u.onerror = end;
+    if (!this.paused && speechSynthesis.paused) speechSynthesis.resume();
     speechSynthesis.speak(u);
+    // Chrome and Edge sometimes hold a queue that never starts; a resume releases it.
+    let started = false;
+    u.addEventListener('start', () => (started = true));
+    setTimeout(() => {
+      if (!started && !this.paused && speechSynthesis.pending && !speechSynthesis.speaking) speechSynthesis.resume();
+    }, 2500);
   }
 }
 

@@ -15,6 +15,8 @@ export interface ChatRequest {
   /** Use the cheaper sub-agent deployment when one is configured. */
   light?: boolean;
   maxCompletionTokens?: number;
+  /** Overrides the client's reasoning effort for this request (e.g. "low" for a fast track). */
+  reasoningEffort?: string;
 }
 
 export interface ChatResult {
@@ -68,8 +70,9 @@ export class AzureOpenAIClient implements LlmClient {
       body.tools = req.tools;
       body.tool_choice = 'auto';
     }
-    if (this.opts.reasoningEffort && this.opts.reasoningEffort !== 'default') {
-      body.reasoning_effort = this.opts.reasoningEffort;
+    const effort = req.reasoningEffort ?? this.opts.reasoningEffort;
+    if (effort && effort !== 'default') {
+      body.reasoning_effort = effort;
     }
     const hasImages = req.messages.some((m) => m.images?.length);
     const payload = JSON.stringify(body);

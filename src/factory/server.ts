@@ -5,15 +5,26 @@ import * as https from 'node:https';
 import * as path from 'node:path';
 import { Audit, readAudit, verifyAudit } from './audit';
 import { Catalog } from './catalog';
-import type { FactoryConfig } from './config';
+import { approvedFolders, approvedFoldersFile, folderProblem, isAllowedPath, isInside, type FactoryConfig } from './config';
 import { listSnapshots } from './deploy';
 import { statusOf } from './factoryTools';
-import { latestInventory } from './inventory';
+import { latestInventory, withCatalog } from './inventory';
 import { isActive, Job, JobKind, JobStore, Requirements, Tracker } from './jobs';
 import { Skills } from './skills';
-import { isSafeId, readJson, Store } from './store';
+import { RUNTIME_ACTIONS } from './runtime';
+import { isSafeId, readJson, Store, writeJsonAtomic } from './store';
 import { BUILT_IN_GUARDRAILS, OperatorRules } from './userRules';
 import { atLeast, canSeeApp, Role, ROLES, User, Users } from './users';
+import { cleanFiles, cleanImages, type Attachments } from '../core/types';
+import { redact } from './redact';
+
+/** Images and file texts sent with a message. File text is redacted before it is stored or shown to the model. */
+function attachmentsFrom(body: any): Attachments {
+  return { images: cleanImages(body?.images), files: cleanFiles(body?.files).map((f) => ({ name: f.name, text: redact(f.text) })) };
+}
+
+/** Routes that carry attachments get a larger body limit; everything else keeps the small one. */
+const ATTACHMENT_ROUTE = /^\/api\/jobs(\/[A-Za-z0-9_-]+\/messages)?$/;
 
 class HttpError extends Error {
   constructor(
@@ -36,7 +47,7 @@ interface Ctx {
 
 type Handler = (c: Ctx) => unknown | Promise<unknown>;
 
-const MIME: Record<string, string> = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.map': 'application/json', '.svg': 'image/svg+xml' };
+const MIME: Record<string, string> = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.map': 'application/json', '.svg': 'image/svg+xml' };
 
 export class ControlPlane {
   readonly jobs: JobStore;
@@ -148,6 +159,13 @@ export class ControlPlane {
         if (!text) throw new HttpError(400, 'Describe the change.');
         mode = 'agent';
         title = typeof b.title === 'string' && b.title.trim() ? b.title.trim().slice(0, 100) : title;
+        if (b.fastTrack === true) {
+          if (!atLeast(c.user.role, 'releaser')) throw new HttpError(403, 'Fast track needs the releaser role, because no one approves the build before the publish.');
+          if (app.environment !== 'development') throw new HttpError(403, `Fast track is for development applications only; ${app.name} is ${app.environment}.`);
+          if (!app.allowedActions.includes('publish') || !app.publishedPath) throw new HttpError(409, `${app.name} has no publishing enabled, so a fast track has nothing to end in.`);
+          params = { fastTrack: true };
+          title = `${title} (fast track)`;
+        }
       } else if (kind === 'rollback') {
         if (!atLeast(c.user.role, 'releaser')) throw new HttpError(403, 'A rollback needs the releaser role.');
         if (!app) throw new HttpError(400, 'Choose the application.');
@@ -159,8 +177,9 @@ export class ControlPlane {
       } else {
         throw new HttpError(400, 'Unknown job kind.');
       }
-      const job = jobs.create({ kind, title, owner: c.user.name, appId: app?.id, mode, prompt, params, idempotencyKey: key });
-      audit.record(c.user.name, 'job.created', { correlationId: job.id, target: app?.id, detail: { kind, requestId: c.requestId } });
+      const attachments = kind === 'chat' || kind === 'change' || kind === 'analyze' ? attachmentsFrom(c.body) : undefined;
+      const job = jobs.create({ kind, title, owner: c.user.name, appId: app?.id, mode, prompt, params, idempotencyKey: key, attachments });
+      audit.record(c.user.name, 'job.created', { correlationId: job.id, target: app?.id, detail: { kind, requestId: c.requestId, fastTrack: params?.fastTrack === true || undefined, images: attachments?.images.length || undefined, files: attachments?.files.map((f) => f.name) } });
       return job;
     });
 
@@ -173,11 +192,13 @@ export class ControlPlane {
     this.route('POST', '/api/jobs/:id/messages', 'investigator', (c) => {
       const job = this.job(c);
       if (job.owner !== c.user.name && c.user.role !== 'admin') throw new HttpError(403, 'Only the job owner can add to it.');
+      const att = attachmentsFrom(c.body);
       const text = typeof c.body?.text === 'string' ? c.body.text.trim() : '';
-      if (!text || text.length > 40_000) throw new HttpError(400, 'The message is empty or too long.');
-      if (job.kind === 'inventory' || job.kind === 'rollback') throw new HttpError(409, 'This kind of job takes no follow-up. Start a new one.');
+      if ((!text && !att.images.length && !att.files.length) || text.length > 40_000) throw new HttpError(400, 'The message is empty or too long.');
+      if (job.kind === 'inventory' || job.kind === 'rollback' || job.kind === 'operation') throw new HttpError(409, 'This kind of job takes no follow-up. Start a new one.');
       if (job.kind === 'change' && isActive(job.state)) throw new HttpError(409, 'The change is still running. Answer its approval card, or wait for it to stop.');
-      jobs.addMessage(job.id, c.user.name, text);
+      jobs.addMessage(job.id, c.user.name, text || 'See the attachment(s).', att);
+      if (att.images.length || att.files.length) audit.record(c.user.name, 'job.attachments', { correlationId: job.id, detail: { images: att.images.length, files: att.files.map((f) => f.name) } });
       return { ok: true };
     });
 
@@ -242,9 +263,78 @@ export class ControlPlane {
       audit.record(c.user.name, 'catalog.removed', { target: app.id });
       return { ok: true };
     });
+    // ---- Creating, running and configuring applications: done by the worker, as operation jobs ----
+    const operation = (c: Ctx, title: string, appId: string | undefined, params: Record<string, unknown>) => {
+      const key = typeof c.body?.idempotencyKey === 'string' && c.body.idempotencyKey.length <= 100 ? c.body.idempotencyKey : undefined;
+      const job = jobs.create({ kind: 'operation', title, owner: c.user.name, appId, mode: 'ask', prompt: title, params, idempotencyKey: key });
+      audit.record(c.user.name, 'job.created', { correlationId: job.id, target: appId, detail: { kind: 'operation', op: params.op, action: params.action, requestId: c.requestId } });
+      return job;
+    };
+    this.route('POST', '/api/catalog/provision', 'developer', (c) => {
+      if (!this.cfg.newApps) throw new HttpError(409, 'New applications are not enabled: an administrator sets newApps in factory.config.json.');
+      if (!canSeeApp(c.user, undefined)) throw new HttpError(403, 'Creating applications is limited to operators with access to all applications.');
+      const b = c.body ?? {};
+      const name = typeof b.name === 'string' ? b.name.trim().slice(0, 80) : '';
+      if (!name) throw new HttpError(400, 'The application needs a name.');
+      return operation(c, `Create application ${name}`, undefined, { op: 'provision', input: { name, type: b.type, environment: b.environment, notes: typeof b.notes === 'string' ? b.notes.slice(0, 4000) : undefined } });
+    });
+    this.route('POST', '/api/catalog/:id/runtime', 'investigator', (c) => {
+      const app = this.app(c);
+      const b = c.body ?? {};
+      if (!RUNTIME_ACTIONS.includes(b.action)) throw new HttpError(400, `action must be one of ${RUNTIME_ACTIONS.join(', ')}.`);
+      if (b.action !== 'status' && !atLeast(c.user.role, 'developer')) throw new HttpError(403, 'Requesting this needs the developer role; a releaser approves it.');
+      const input = { kind: b.kind, entry: b.entry, arguments: b.arguments, port: b.port, schedule: b.schedule };
+      return operation(c, `${String(b.action).replace(/^./, (x) => x.toUpperCase())} ${app.name}`, app.id, { op: 'runtime', action: b.action, input });
+    });
+    this.route('POST', '/api/catalog/:id/settings', 'admin', (c) => {
+      const app = this.app(c);
+      if (!app.publishedPath) throw new HttpError(409, `${app.name} has no published folder.`);
+      const set = c.body?.set && typeof c.body.set === 'object' && !Array.isArray(c.body.set) ? c.body.set : {};
+      const remove = Array.isArray(c.body?.remove) ? c.body.remove.map(String) : [];
+      if (!Object.keys(set).length && !remove.length) throw new HttpError(400, 'Nothing to change.');
+      for (const k of [...Object.keys(set), ...remove]) if (!/^[A-Za-z_][A-Za-z0-9_]{0,80}$/.test(k)) throw new HttpError(400, `"${k}" is not a valid setting name.`);
+      // The values reach the worker through a one-time file it deletes after writing them; they are never in the job, its events or the audit.
+      const token = `s${crypto.randomBytes(16).toString('hex')}`;
+      writeJsonAtomic(this.store.p('inbox-secrets', `${token}.json`), { set, remove });
+      return operation(c, `Update settings of ${app.name}`, app.id, { op: 'settings', token, keys: Object.keys(set), remove });
+    });
+    // ---- Approved folders: allowedRoots additions made from the browser, inside cfg.folderLimit ----
+    const folderList = () => approvedFolders(this.cfg).map((f) => ({ ...f, problem: folderProblem(this.cfg, f.path), usedBy: catalog.all().filter((a) => [a.sourcePath, a.publishedPath].some((p) => p && isInside(f.path, p))).map((a) => a.id) }));
+    this.route('GET', '/api/folders', 'developer', () => ({ fixed: this.cfg.allowedRoots, limit: this.cfg.folderLimit ?? [], approved: folderList() }));
+    this.route('POST', '/api/folders', 'releaser', (c) => {
+      const b = c.body ?? {};
+      const p = typeof b.path === 'string' ? path.resolve(b.path.trim()) : '';
+      const problem = folderProblem(this.cfg, p);
+      if (problem) throw new HttpError(400, problem);
+      let isDir = false;
+      try {
+        isDir = fs.statSync(p).isDirectory();
+      } catch {
+        isDir = false;
+      }
+      if (!isDir) throw new HttpError(400, `${p} does not exist or is not a folder.`);
+      if (isAllowedPath(this.cfg, p)) throw new HttpError(409, `${p} is already inside an allowed folder.`);
+      const note = typeof b.note === 'string' ? b.note.trim().slice(0, 200) : undefined;
+      const list = approvedFolders(this.cfg).filter((f) => !isInside(p, f.path));
+      list.push({ path: p, by: c.user.name, at: new Date().toISOString(), note: note || undefined });
+      writeJsonAtomic(approvedFoldersFile(this.cfg), list);
+      audit.record(c.user.name, 'folder.approved', { target: p, detail: { note } });
+      return folderList();
+    });
+    this.route('POST', '/api/folders/revoke', 'releaser', (c) => {
+      const p = typeof c.body?.path === 'string' ? path.resolve(c.body.path) : '';
+      const hit = folderList().find((f) => path.resolve(f.path).toLowerCase() === p.toLowerCase());
+      if (!hit) throw new HttpError(404, 'That folder is not on the approved list.');
+      if (hit.usedBy.length) throw new HttpError(409, `Catalog entries still use this folder: ${hit.usedBy.join(', ')}. Change or remove them first.`);
+      writeJsonAtomic(approvedFoldersFile(this.cfg), approvedFolders(this.cfg).filter((f) => path.resolve(f.path).toLowerCase() !== p.toLowerCase()));
+      audit.record(c.user.name, 'folder.revoked', { target: hit.path });
+      return folderList();
+    });
+
     this.route('GET', '/api/inventory/latest', 'investigator', (c) => {
       if (!canSeeApp(c.user, undefined)) throw new HttpError(403, 'The server inventory is limited to operators with access to all applications.');
-      return latestInventory(this.store) ?? null;
+      const inv = latestInventory(this.store);
+      return inv ? withCatalog(inv, catalog.all()) : null;
     });
 
     // ---- Skills, rules, guardrails ----
@@ -319,14 +409,14 @@ export class ControlPlane {
     return ++h.n > 600;
   }
 
-  private async readBody(req: http.IncomingMessage): Promise<any> {
+  private async readBody(req: http.IncomingMessage, limit: number): Promise<any> {
     if (req.method === 'GET' || req.method === 'DELETE') return undefined;
     if (!/^application\/json/i.test(req.headers['content-type'] ?? '')) throw new HttpError(415, 'Send JSON.');
     const chunks: Buffer[] = [];
     let size = 0;
     for await (const chunk of req) {
       size += (chunk as Buffer).length;
-      if (size > 2_000_000) throw new HttpError(413, 'The request is too large.');
+      if (size > limit) throw new HttpError(413, limit > 2_000_000 ? 'The attachments are too large. Send fewer or smaller files.' : 'The request is too large.');
       chunks.push(chunk as Buffer);
     }
     try {
@@ -358,14 +448,14 @@ export class ControlPlane {
       const found = this.users.session(this.cookie(req));
       const flags = { demo: this.cfg.demo, insecureHttp: !this.tls, needsSetup: this.users.needsSetup() };
       if (p === '/api/session' && method === 'GET') {
-        return this.send(res, 200, found ? { user: { name: found.user.name, role: found.user.role, apps: found.user.apps }, csrf: found.session.csrf, flags, salesforceOrgs: this.cfg.salesforce.orgs, allowedRoots: atLeast(found.user.role, 'developer') ? this.cfg.allowedRoots : undefined, roles: ROLES } : { user: null, flags });
+        return this.send(res, 200, found ? { user: { name: found.user.name, role: found.user.role, apps: found.user.apps }, csrf: found.session.csrf, flags, salesforceOrgs: this.cfg.salesforce.orgs, allowedRoots: atLeast(found.user.role, 'developer') ? [...this.cfg.allowedRoots, ...approvedFolders(this.cfg).filter((f) => !folderProblem(this.cfg, f.path)).map((f) => f.path)] : undefined, folderLimit: atLeast(found.user.role, 'developer') ? this.cfg.folderLimit ?? [] : undefined, roles: ROLES, newApps: !!this.cfg.newApps, portRange: this.cfg.runtime.portRange ?? null } : { user: null, flags });
       }
       // A state-changing request must come from our own page: same origin, and (once signed in) the session's CSRF token.
       if (method !== 'GET') {
         const origin = req.headers.origin;
         if (origin && new URL(origin).host !== req.headers.host) throw new HttpError(403, 'Cross-site request refused.');
       }
-      const body = await this.readBody(req);
+      const body = await this.readBody(req, found && method === 'POST' && ATTACHMENT_ROUTE.test(p) ? 16_000_000 : 2_000_000);
       const cookieFlags = `HttpOnly; SameSite=Strict; Path=/${this.tls ? '; Secure' : ''}`;
 
       if (p === '/api/setup' && method === 'POST') {

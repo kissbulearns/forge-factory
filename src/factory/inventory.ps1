@@ -2,6 +2,22 @@
 # Every cmdlet here is a Get-*; nothing is started, stopped, recycled or changed.
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
+# Input on stdin: {"taskAuthors": ["DOMAIN\*", ...]}. When given, only tasks whose author matches one of them
+# (-like, case-insensitive) are read; the others are counted and nothing else about them is collected.
+# Tasks under one of "taskFolders" (the factory's own folder) are always read: tasks registered by a script have no author.
+$taskAuthors = @()
+$taskFolders = @()
+try {
+  $in = [Console]::In.ReadToEnd() | ConvertFrom-Json
+  if ($in.taskAuthors) { $taskAuthors = @($in.taskAuthors | ForEach-Object { [string]$_ }) }
+  if ($in.taskFolders) { $taskFolders = @($in.taskFolders | ForEach-Object { [string]$_ }) }
+} catch { }
+function Is-Ours($task) {
+  if (-not $taskAuthors.Count) { return $true }
+  foreach ($f in $taskFolders) { if ([string]$task.TaskPath -like "$f*") { return $true } }
+  foreach ($p in $taskAuthors) { if ([string]$task.Author -like $p) { return $true } }
+  return $false
+}
 $out = [ordered]@{
   host = $env:COMPUTERNAME
   collectedAt = (Get-Date).ToUniversalTime().ToString('o')
@@ -9,6 +25,7 @@ $out = [ordered]@{
   sites = @()
   appPools = @()
   tasks = @()
+  tasksNotRead = 0
   errors = @()
 }
 function Expand([string]$p) { if ($p) { [Environment]::ExpandEnvironmentVariables($p) } else { '' } }
@@ -36,7 +53,10 @@ try {
   })
 } catch { $out.errors += "IIS: $($_.Exception.Message)" }
 try {
-  $out.tasks = @(Get-ScheduledTask | ForEach-Object {
+  $all = @(Get-ScheduledTask)
+  $ours = @($all | Where-Object { Is-Ours $_ })
+  $out.tasksNotRead = $all.Count - $ours.Count
+  $out.tasks = @($ours | ForEach-Object {
     $t = $_
     $info = $null
     try { $info = $t | Get-ScheduledTaskInfo -ErrorAction Stop } catch { }

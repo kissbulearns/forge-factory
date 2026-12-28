@@ -1,3 +1,4 @@
+import { attachButton, Tray, trayHtml } from './attach';
 import { $, $$, ago, api, appName, attempt, can, cost, esc, ICON, isActive, md, modal, S, stateChip, toast, when } from './core';
 
 const lines = (s: string): string[] => s.split('\n').map((l) => l.trim()).filter(Boolean);
@@ -67,10 +68,26 @@ export function changeDialog(appId?: string): void {
   const m = modal('New change request', `
     <label class="f"><span>Application</span><select name="app">${apps.map((a) => `<option value="${esc(a.id)}" ${a.id === appId ? 'selected' : ''}>${esc(a.name)} — ${esc(a.environment)}</option>`).join('')}</select></label>
     ${field('Title', 'title', '', 'a short name for the board')}
-    <label class="f"><span>What should change? <small>— behaviour, not implementation. Intake may narrow the scope or ask a question.</small></span><textarea class="prose" name="prompt" rows="7"></textarea></label>
+    <label class="f"><span>What should change? <small>— behaviour, not implementation. Intake may narrow the scope or ask a question.</small></span><div class="dropbox"><textarea class="prose" name="prompt" rows="7" placeholder="Paste or drop screenshots, logs, Word, Excel or PDF files here too."></textarea>${trayHtml('crAtts')}</div></label>
+    <div class="actions" style="margin:-4px 0 12px">${attachButton('crAttach')}<span class="small muted">Screenshots of the error, logs, or a spec document help intake and the builder.</span></div>
+    ${can('releaser') ? `<label class="check" id="fastRow"><input type="checkbox" name="fast"> <span><b>Fast track</b> <small class="muted">— development apps only. One builder and the automated checks, no intake, spec, review or command approvals; only the publish asks. Aims to be ready to publish in about three minutes.</small></span></label>` : ''}
     <div class="note">The change is built in an isolated copy. Nothing reaches the published folder until a releaser approves the deployment preview.</div>`, '<button class="btn primary" id="go">Send to the factory</button>');
+  const tray = new Tray($('#crAtts', m.el), $('.dropbox', m.el), $('[name=prompt]', m.el));
+  $('#crAttach', m.el).onclick = () => tray.open();
+  const fastBox = m.el.querySelector<HTMLInputElement>('[name=fast]');
+  const syncFast = () => {
+    if (!fastBox) return;
+    const a = apps.find((x) => x.id === val(m.el, 'app'));
+    const ok = !!a && a.environment === 'development' && a.allowedActions.includes('publish') && !!a.publishedPath;
+    fastBox.disabled = !ok;
+    if (!ok) fastBox.checked = false;
+    fastBox.parentElement!.title = ok ? '' : 'Only for development applications with publishing enabled.';
+  };
+  syncFast();
+  $('[name=app]', m.el).addEventListener('change', syncFast);
   $('#go', m.el).onclick = async () => {
-    const job = await attempt(() => api('POST', '/api/jobs', { kind: 'change', appId: val(m.el, 'app'), title: val(m.el, 'title'), prompt: val(m.el, 'prompt'), idempotencyKey: `${Date.now()}-${Math.random()}` }));
+    if (tray.loading) return toast('Still reading an attachment. Send again in a moment.', true);
+    const job = await attempt(() => api('POST', '/api/jobs', { kind: 'change', appId: val(m.el, 'app'), title: val(m.el, 'title'), prompt: val(m.el, 'prompt'), fastTrack: !!fastBox?.checked || undefined, ...tray.payload(), idempotencyKey: `${Date.now()}-${Math.random()}` }));
     if (job) {
       m.close();
       location.hash = `#/chat/${job.id}`;
@@ -97,7 +114,8 @@ export function inventoryView(root: HTMLElement): () => void {
       ${inv.sample ? '<div class="note warn"><b>Sample data.</b> This is built-in demonstration data, not a scan of this machine.</div>' : ''}
       ${!inv.iisAvailable ? '<div class="note warn">IIS could not be read. The worker identity may lack permission, or IIS is not installed.</div>' : ''}
       ${inv.errors.map((e: string) => `<div class="note bad">${esc(e)}</div>`).join('')}
-      <div class="tiles">${[[inv.sites.length, 'IIS applications'], [inv.appPools.length, 'application pools'], [inv.tasks.length, 'scheduled tasks'], [inv.excluded.length, 'system tasks set aside'], [inv.unmapped.length, 'unmapped items']].map(([n, l]) => `<div class="tile"><b>${n}</b><span>${l}</span></div>`).join('')}</div>
+      <div class="tiles">${[[inv.sites.length, 'IIS applications'], [inv.appPools.length, 'application pools'], [inv.tasks.length, 'scheduled tasks'], [inv.excluded.length, 'system tasks set aside'], ...(inv.tasksNotRead ? [[inv.tasksNotRead, 'tasks by other authors, not read']] : []), [inv.unmapped.length, 'unmapped items']].map(([n, l]) => `<div class="tile"><b>${n}</b><span>${l}</span></div>`).join('')}</div>
+      ${inv.taskAuthors?.length ? `<div class="small muted" style="margin:-4px 0 12px">Only scheduled tasks whose author matches ${inv.taskAuthors.map((a: string) => `<span class="mono">${esc(a)}</span>`).join(', ')} are read (<span class="mono">inventory.taskAuthors</span> in factory.config.json).</div>` : ''}
       <div class="card"><h2>IIS applications</h2><table><tr><th>Site / application</th><th>State</th><th>Bindings</th><th>Published folder</th><th>App pool</th><th>Catalog</th></tr>
         ${inv.sites.map((s: any) => `<tr><td><b>${esc(s.site)}</b>${s.application === '/' ? '' : `<span class="mono">${esc(s.application)}</span>`}${s.candidate.type ? `<div><span class="chip">looks like ${esc(s.candidate.type)}</span></div>` : ''}</td><td><span class="chip ${s.state === 'Started' ? 'ok' : ''}">${esc(s.state)}</span></td><td class="mono">${s.bindings.map(esc).join('<br>')}</td><td><span class="mono">${esc(s.physicalPath || 'unknown')}</span>${notes(s)}</td><td>${esc(s.appPool)}<div class="small ${s.appPoolSharedWith.length ? '' : 'muted'}" ${s.appPoolSharedWith.length ? 'style="color:var(--warn)"' : ''}>${s.appPoolSharedWith.length ? `shared with ${s.appPoolSharedWith.map(esc).join(', ')}` : 'used by nothing else'}</div></td><td>${cat(s)}</td></tr>`).join('') || '<tr><td colspan="6" class="muted">None found.</td></tr>'}</table></div>
       <div class="card"><h2>Scheduled tasks <span class="chip">system tasks excluded</span></h2><table><tr><th>Task</th><th>State</th><th>Schedule</th><th>Runs</th><th>Last / next run</th><th>Catalog</th></tr>
@@ -137,13 +155,121 @@ export function inventoryView(root: HTMLElement): () => void {
 
 // ---------------------------------------------------------------- Catalog
 
+const APP_ACTIONS = ['analyze', 'modify', 'publish', 'rollback', 'run', 'schedule'];
+const WEEKDAYS = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
+
+/** Starts an operation job on the worker and opens it, where its approval card appears. */
+async function operation(path: string, body: Record<string, unknown>): Promise<void> {
+  const job = await attempt(() => api('POST', path, { ...body, idempotencyKey: `op-${Date.now()}-${Math.random()}` }));
+  if (job) location.hash = `#/chat/${job.id}`;
+}
+
+function newAppDialog(): void {
+  const m = modal('New application', `
+    <div class="note">Creates the application's empty source and published folders on the server and a <b>draft</b> catalog entry. After an administrator approves the entry, raise a change request on it describing what to build. The factory writes, checks, reviews and publishes the code, and can then run or schedule it.</div>
+    <div class="grid3">${field('Name', 'name', '', 'the ID and folder names come from it')}${select('Type', 'type', ['python-batch', 'python-iis', 'dotnet-iis', 'other'], 'python-batch')}${select('Environment', 'environment', ['development', 'test', 'production'], 'development')}</div>
+    <label class="f"><span>What it is for</span><textarea class="prose" name="notes" rows="3"></textarea></label>`, '<button class="btn primary" id="go">Create</button>');
+  $('#go', m.el).onclick = async () => {
+    m.close();
+    await operation('/api/catalog/provision', { name: val(m.el, 'name'), type: val(m.el, 'type'), environment: val(m.el, 'environment'), notes: $<HTMLTextAreaElement>('[name=notes]', m.el).value });
+  };
+}
+
+function runtimeDialog(a: any): void {
+  const rt = a.runtime ?? {};
+  const s = rt.schedule ?? { type: 'none' };
+  const m = modal(`Run and schedule ${a.name}`, `
+    <div class="note">The factory registers one task, <span class="mono">${esc(a.id ? `forge-${a.id}` : '')}</span>, in its own Task Scheduler folder. It runs the launcher from the published folder as the worker account. A releaser approves the exact task before it is registered.</div>
+    <div class="note">Kind <span class="mono">auto</span> uses what the application declares in its <span class="mono">forge-app.json</span>, which also says how the factory fills its <span class="mono">.env</span> from its own configuration. The port and schedule below apply to whichever kind that is.</div>
+    <div class="grid3">${select('Kind', 'kind', ['auto', 'batch', 'service'], 'auto')}${field('Launcher', 'entry', rt.entry ?? 'run.bat', 'a .bat in the published folder')}${field('Arguments', 'arguments', rt.arguments ?? '', 'optional, fixed')}</div>
+    <div data-for="service">${field('Port', 'port', rt.port ?? '', S.portRange ? `${S.portRange[0]}-${S.portRange[1]}; empty takes the next free one` : 'no port range is configured')}</div>
+    <div data-for="batch" class="grid3">${select('Schedule', 'stype', ['none', 'startup', 'daily', 'weekly', 'minutes'], s.type)}${field('At', 'at', s.at ?? '02:00', 'HH:MM, server time; daily and weekly')}${field('Every (minutes)', 'every', s.every ?? 60, 'for "minutes"; 5 to 1440')}</div>
+    <div data-for="batch"><label class="f"><span>Days <small>— for weekly</small></span><div class="checks">${WEEKDAYS.map((d) => `<label><input type="checkbox" name="day-${d}" ${(s.days ?? ['Monday']).includes(d) ? 'checked' : ''}> ${d.slice(0, 3)}</label>`).join('')}</div></label></div>`,
+    '<button class="btn primary" id="go">Request</button>');
+  const sync = () => $$('[data-for]', m.el).forEach((el) => (el.hidden = val(m.el, 'kind') !== 'auto' && el.dataset.for !== val(m.el, 'kind')));
+  $<HTMLSelectElement>('[name=kind]', m.el).onchange = sync;
+  sync();
+  $('#go', m.el).onclick = async () => {
+    const kind = val(m.el, 'kind');
+    const body: Record<string, unknown> = { action: 'configure', kind, entry: val(m.el, 'entry'), arguments: val(m.el, 'arguments') };
+    if (kind !== 'batch') body.port = val(m.el, 'port') ? Number(val(m.el, 'port')) : undefined;
+    if (kind !== 'service') body.schedule = { type: val(m.el, 'stype'), at: val(m.el, 'at'), every: Number(val(m.el, 'every')), days: WEEKDAYS.filter((d) => $<HTMLInputElement>(`[name="day-${d}"]`, m.el).checked) };
+    m.close();
+    await operation(`/api/catalog/${a.id}/runtime`, body);
+  };
+}
+
+function settingsDialog(a: any, keys: string[]): void {
+  const m = modal(`Settings of ${a.name}`, `
+    <div class="note">Written to <span class="mono">${esc(a.publishedPath ?? '')}\\.env</span>, which the application reads. Values are never shown again, never sent to the model and never published or backed up. Existing settings you do not mention stay as they are.</div>
+    <div class="small muted" style="margin-bottom:10px">Set now: ${keys.map((k) => `<span class="mono">${esc(k)}</span>`).join(', ') || 'none'}</div>
+    <label class="f"><span>Set or replace <small>— one NAME=value per line</small></span><textarea name="set" rows="6" spellcheck="false" autocomplete="off" placeholder="PG_HOST=10.0.0.5&#10;PG_PASSWORD=..."></textarea></label>
+    ${field('Remove', 'remove', '', 'names, comma separated')}`, '<button class="btn primary" id="go">Save settings</button>');
+  $('#go', m.el).onclick = async () => {
+    const set: Record<string, string> = {};
+    for (const line of $<HTMLTextAreaElement>('[name=set]', m.el).value.split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      const i = line.indexOf('=');
+      if (i < 1) return toast(`"${line.slice(0, 40)}" is not NAME=value.`, true);
+      set[line.slice(0, i).trim()] = line.slice(i + 1).trim().replace(/^"(.*)"$/, '$1');
+    }
+    m.close();
+    await operation(`/api/catalog/${a.id}/settings`, { set, remove: val(m.el, 'remove').split(',').map((x) => x.trim()).filter(Boolean) });
+  };
+}
+
+function runtimeCard(a: any, s: any): string {
+  const rt = a.runtime;
+  const st = s.runtime?.lastKnown ?? {};
+  const t = st.task ?? {};
+  const allowRun = a.status === 'managed' && a.allowedActions.includes('run') && can('developer');
+  const allowSched = a.status === 'managed' && a.allowedActions.includes('schedule') && can('developer');
+  const btn = (action: string, label: string, on: boolean, cls = '') => `<button class="btn sm ${cls}" data-rt="${action}" ${on ? '' : 'disabled'}>${label}</button>`;
+  return `<div class="card"><h2>Run and schedule ${rt ? `<span class="chip ${rt.kind === 'service' ? 'info' : ''}">${esc(rt.kind)}</span>` : ''}</h2>
+    ${rt ? `<dl class="kv"><dt>Task</dt><dd class="mono">${esc(rt.taskFolder)}${esc(rt.taskName)}</dd>
+      <dt>Runs</dt><dd class="mono">${esc(rt.entry)} ${esc(rt.arguments ?? '')}</dd>
+      <dt>${rt.kind === 'service' ? 'Address' : 'Schedule'}</dt><dd>${rt.kind === 'service' ? `<a class="mono" href="${esc(st.health?.url ?? `http://${location.hostname}:${rt.port}/`)}" target="_blank" rel="noopener">${esc(st.health?.url ?? `http://${location.hostname}:${rt.port}/`)}</a> ${st.health ? (st.health.ok ? `<span class="chip ok">answers (${esc(st.health.status)})</span>` : '<span class="chip bad">not answering</span>') : ''}` : esc(scheduleText(rt.schedule))}</dd>
+      <dt>Last known</dt><dd>${t.exists === false ? '<span class="chip bad">task not registered</span>' : t.state ? `<span class="chip ${t.state === 'Running' || t.state === 'Ready' ? 'ok' : 'warn'}">${esc(t.state)}</span>${t.lastRunTime ? ` last run ${esc(ago(t.lastRunTime))} (result ${esc(t.lastResult)})` : ''}${t.nextRunTime ? ` · next ${esc(when(t.nextRunTime))}` : ''}` : '<span class="muted">unknown</span>'} <span class="small muted">${st.at ? `as of ${esc(ago(st.at))}` : ''}</span></dd>
+      ${st.lastRun ? `<dt>Last manual run</dt><dd>${esc(ago(st.lastRun.at))} by ${esc(st.lastRun.by)}: ${st.lastRun.timedOut ? '<span class="chip bad">timed out</span>' : `<span class="chip ${st.lastRun.exitCode === 0 ? 'ok' : 'bad'}">exit ${esc(st.lastRun.exitCode)}</span>`}</dd>` : ''}
+      <dt>Configured</dt><dd>by ${esc(rt.configuredBy)} ${esc(ago(rt.configuredAt))}</dd></dl>` : '<div class="muted" style="margin-bottom:10px">Not run by the factory yet. Publish a <span class="mono">run.bat</span> launcher, then configure it as a batch job (on demand or on a schedule) or a service (kept running, such as a web app).</div>'}
+    <div class="small muted" style="margin:8px 0">Settings (.env): ${(st.settingsKeys ?? []).map((k: string) => `<span class="mono">${esc(k)}</span>`).join(', ') || 'none recorded'}</div>
+    <div class="actions">
+      ${btn('configure', rt ? 'Change…' : 'Configure…', allowSched && !!a.publishedPath, 'primary')}
+      ${rt?.kind === 'batch' ? btn('run', 'Run now', allowRun) : ''}
+      ${rt?.kind === 'service' ? `${btn('start', 'Start', allowRun)}${btn('restart', 'Restart', allowRun)}${btn('stop', 'Stop', allowRun, 'danger')}` : ''}
+      ${rt?.kind === 'batch' && rt.schedule?.type !== 'none' ? `${btn('enable', 'Enable schedule', allowSched)}${btn('disable', 'Disable schedule', allowSched)}` : ''}
+      ${rt ? btn('remove', 'Remove task', allowSched, 'danger') : ''}
+      ${btn('status', 'Refresh status', can('investigator'))}
+      <button class="btn sm" id="settings" ${can('admin') && a.publishedPath ? '' : 'disabled title="Needs an administrator"'}>Settings…</button>
+    </div>
+    ${!a.allowedActions.includes('run') || !a.allowedActions.includes('schedule') ? '<div class="small muted" style="margin-top:8px">Allow <b>run</b> and <b>schedule</b> in the entry (Edit), and have it approved, to use these.</div>' : ''}</div>`;
+}
+
+const scheduleText = (s: any): string => (!s || s.type === 'none' ? 'on demand only' : s.type === 'startup' ? 'when the server starts' : s.type === 'daily' ? `daily at ${s.at}` : s.type === 'weekly' ? `weekly on ${(s.days ?? []).join(', ')} at ${s.at}` : `every ${s.every} minutes`);
+
+/** Client-side mirror of the server check, only to offer an approval; the server decides. */
+const inRoots = (p: string): boolean => {
+  const b = p.trim().toLowerCase().replace(/[\\/]+$/, '');
+  return !!b && S.roots.some((r) => {
+    const a = r.toLowerCase().replace(/[\\/]+$/, '');
+    return b === a || b.startsWith(`${a}\\`);
+  });
+};
+
+async function approveFolder(p: string, note: string): Promise<boolean> {
+  const list = await attempt(() => api('POST', '/api/folders', { path: p, note }), `Approved ${p}.`);
+  if (!list) return false;
+  S.roots = [...new Set([...S.roots, ...list.filter((f: any) => !f.problem).map((f: any) => f.path)])];
+  return true;
+}
+
 function appDialog(app: any, notes: string[] = [], done: () => void = () => undefined): void {
   const editing = !!app.id;
   const r = app.rules ?? {};
   const m = modal(editing ? `Edit ${app.name}` : 'Add an application or codebase', `
     ${notes.length ? `<div class="note"><b>From the scan</b><br>${notes.map(esc).join('<br>')}</div>` : ''}
     ${!editing && !notes.length ? '<div class="note">Point the factory at a codebase: give it a name and the folder on this server. It is added as a draft; run <b>Analyse codebase</b> on it and the agent will read the code and record a profile it can work from later.</div>' : ''}
-    ${S.roots.length ? `<div class="small muted" style="margin-bottom:12px">Folders the factory may use: ${S.roots.map((x) => `<span class="mono">${esc(x)}</span>`).join(', ')}</div>` : '<div class="note warn">No folder is allowed yet. An administrator lists them under <span class="mono">allowedRoots</span> in <span class="mono">factory.config.json</span>.</div>'}
+    <div id="folderNote"></div>
     <div class="grid3">${field('Name', 'name', app.name)}${select('Type', 'type', ['python-iis', 'python-batch', 'dotnet-iis', 'salesforce', 'other'], app.type ?? 'other')}${select('Environment', 'environment', ['development', 'test', 'production'], app.environment ?? 'development')}</div>
     ${field('Source folder', 'sourcePath', app.sourcePath, 'where the code lives; leave empty if unknown')}
     <div class="grid2">${field('Published folder', 'publishedPath', app.publishedPath, 'what IIS or the task runs from')}${field('Artifact folder', 'artifactDir', app.artifactDir, 'inside the source; empty publishes the whole source')}</div>
@@ -154,9 +280,21 @@ function appDialog(app: any, notes: string[] = [], done: () => void = () => unde
     <div class="grid3">${field('Owner', 'owner', app.owner)}${field('Backup folder', 'backupLocation', app.backup?.location, 'empty uses the factory data folder')}${field('Snapshots kept', 'retention', app.backup?.retention, 'empty uses the default')}</div>
     <div class="grid2">${area('Exclude everywhere', 'exclude', (r.exclude ?? []).join('\n'), 'globs never copied, backed up or published: logs, caches, secrets', 4)}${area('Do not publish', 'publishExclude', (r.publishExclude ?? []).join('\n'), 'in the source and the workspace, never published: tests, docs', 4)}</div>
     <div class="grid2">${area('Always retain on publish', 'alwaysRetain', (r.alwaysRetain ?? []).join('\n'), 'published files never overwritten: uploads, local config', 3)}${area('Protected paths', 'protectedPaths', (r.protectedPaths ?? []).join('\n'), 'files a change request may not alter', 3)}</div>
-    <label class="f"><span>Allowed actions</span><div class="checks">${['analyze', 'modify', 'publish', 'rollback'].map((a) => `<label><input type="checkbox" name="act-${a}" ${(app.allowedActions ?? ['analyze']).includes(a) ? 'checked' : ''}> ${a}</label>`).join('')}</div></label>
+    <label class="f"><span>Allowed actions <small>— run: run once, start and stop · schedule: register, change and remove its scheduled task</small></span><div class="checks">${APP_ACTIONS.map((a) => `<label><input type="checkbox" name="act-${a}" ${(app.allowedActions ?? ['analyze']).includes(a) ? 'checked' : ''}> ${a}</label>`).join('')}</div></label>
     <label class="f"><span>Notes</span><textarea class="prose" name="notes" rows="2">${esc(app.notes ?? '')}</textarea></label>`,
     `<span class="small muted" style="margin-right:auto">${editing && app.status === 'managed' ? 'Changing folders, commands, environment or allowed actions returns the entry to draft for a new approval.' : 'Saved as a draft until an administrator approves it.'}</span><button class="btn primary" id="save">Save</button>`);
+  const folderNote = () => {
+    const box = $('#folderNote', m.el);
+    const outside = [...new Set([val(m.el, 'sourcePath'), val(m.el, 'publishedPath')].map((x) => x.trim()).filter((x) => x && !inRoots(x)))];
+    box.innerHTML = `${S.roots.length ? `<div class="small muted" style="margin-bottom:12px">Folders the factory may use: ${S.roots.map((x) => `<span class="mono">${esc(x)}</span>`).join(', ')}</div>` : ''}
+      ${outside.map((p) => `<div class="note warn"><span class="mono">${esc(p)}</span> is not a folder the factory may use yet. ${can('releaser') ? `<button class="btn sm" data-approve="${esc(p)}">Approve this folder</button>` : 'A releaser can approve it here or on the Settings page.'}</div>`).join('')}`;
+    $$('[data-approve]', box).forEach((b) => (b.onclick = async () => {
+      if (!confirm(`Let the factory read, back up and publish into\n\n${b.dataset.approve}\n\nand everything under it? This is recorded in the audit log.`)) return;
+      if (await approveFolder(b.dataset.approve!, `for ${val(m.el, 'name') || 'a catalog entry'}`)) folderNote();
+    }));
+  };
+  ['sourcePath', 'publishedPath'].forEach((n) => $(`[name=${n}]`, m.el).addEventListener('change', folderNote));
+  folderNote();
   $('#save', m.el).onclick = async () => {
     const taskNames = lines(val(m.el, 'tasks'));
     const body = {
@@ -168,7 +306,7 @@ function appDialog(app: any, notes: string[] = [], done: () => void = () => unde
       healthCheck: val(m.el, 'health') ? { url: val(m.el, 'health') } : undefined,
       backup: { location: val(m.el, 'backupLocation'), retention: Number(val(m.el, 'retention')) || undefined },
       rules: { exclude: lines(val(m.el, 'exclude')), publishExclude: lines(val(m.el, 'publishExclude')), alwaysRetain: lines(val(m.el, 'alwaysRetain')), protectedPaths: lines(val(m.el, 'protectedPaths')) },
-      allowedActions: ['analyze', 'modify', 'publish', 'rollback'].filter((a) => $<HTMLInputElement>(`[name=act-${a}]`, m.el).checked),
+      allowedActions: APP_ACTIONS.filter((a) => $<HTMLInputElement>(`[name=act-${a}]`, m.el).checked),
       notes: val(m.el, 'notes'), discoveredFrom: app.discoveredFrom,
     };
     const saved = await attempt(() => (editing ? api('PUT', `/api/catalog/${app.id}`, body) : api('POST', '/api/catalog', body)), 'Saved.');
@@ -184,9 +322,11 @@ function appDialog(app: any, notes: string[] = [], done: () => void = () => unde
 export function catalogView(root: HTMLElement, id?: string): () => void {
   const list = async () => {
     await refreshApps();
-    root.innerHTML = `<div class="page"><div class="page-head"><div><h1>Application catalog</h1><p>The authority on what the factory may inspect, change and publish. Add a codebase here to bring a new or migrated application under support.</p></div><span class="spacer"></span><button class="btn primary" id="add" ${can('developer') ? '' : 'disabled'}>${ICON.plus} Add codebase</button></div>
-      ${S.apps.length ? `<div class="cards">${S.apps.map((a) => `<a class="card appcard" href="#/catalog/${esc(a.id)}"><div class="top"><b>${esc(a.name)}</b><span class="chip ${a.status === 'managed' ? 'ok' : 'warn'}">${a.status === 'managed' ? 'Managed' : 'Draft'}</span></div><div class="actions" style="margin-bottom:10px"><span class="chip">${esc(a.type)}</span><span class="chip ${a.environment === 'production' ? 'bad' : 'info'}">${esc(a.environment)}</span>${a.allowedActions.map((x: string) => `<span class="chip">${esc(x)}</span>`).join('')}</div><div class="path">src ${esc(a.sourcePath ?? '— unmapped')}</div><div class="path">pub ${esc(a.publishedPath ?? '— unmapped')}</div></a>`).join('')}</div>` : '<div class="empty">The catalog is empty. Scan the server on the Inventory page and add what you want managed, or add a codebase by its folder.</div>'}</div>`;
+    root.innerHTML = `<div class="page"><div class="page-head"><div><h1>Application catalog</h1><p>The authority on what the factory may inspect, change and publish. Add a codebase here to bring a new or migrated application under support.</p></div><span class="spacer"></span>${S.newApps ? `<button class="btn" id="newApp" ${can('developer') ? '' : 'disabled'}>${ICON.plus} New application</button>` : ''}<button class="btn primary" id="add" ${can('developer') ? '' : 'disabled'}>${ICON.plus} Add codebase</button></div>
+      ${S.apps.length ? `<div class="cards">${S.apps.map((a) => `<a class="card appcard" href="#/catalog/${esc(a.id)}"><div class="top"><b>${esc(a.name)}</b><span class="chip ${a.status === 'managed' ? 'ok' : 'warn'}">${a.status === 'managed' ? 'Managed' : 'Draft'}</span></div><div class="actions" style="margin-bottom:10px"><span class="chip">${esc(a.type)}</span><span class="chip ${a.environment === 'production' ? 'bad' : 'info'}">${esc(a.environment)}</span>${a.allowedActions.map((x: string) => `<span class="chip">${esc(x)}</span>`).join('')}</div><div class="path">src ${esc(a.sourcePath ?? '— unmapped')}</div><div class="path">pub ${esc(a.publishedPath ?? '— unmapped')}</div>${a.runtime?.kind === 'service' ? `<div class="path">web http://${esc(location.hostname)}:${esc(a.runtime.port)}/</div>` : a.runtime ? `<div class="path">runs ${esc(scheduleText(a.runtime.schedule))}</div>` : ''}</a>`).join('')}</div>` : '<div class="empty">The catalog is empty. Scan the server on the Inventory page and add what you want managed, or add a codebase by its folder.</div>'}</div>`;
     $('#add', root).onclick = () => appDialog({}, [], list);
+    const newApp = $('#newApp', root);
+    if (newApp) newApp.onclick = () => newAppDialog();
   };
   const detail = async () => {
     const d = await api('GET', `/api/catalog/${id}`).catch(() => undefined);
@@ -214,6 +354,7 @@ export function catalogView(root: HTMLElement, id?: string): () => void {
         <dt>IIS state</dt><dd>${s.iis && typeof s.iis === 'object' ? `${esc(s.iis.state)} · pool ${esc(s.iis.appPoolState ?? '?')} <span class="small muted">as of ${esc(ago(s.iis.asOf))}${s.inventoryIsSample ? ' (sample data)' : ''}</span>` : `<span class="muted">${esc(s.iis ?? 'not applicable')}</span>`}</dd>
         <dt>Tasks</dt><dd>${s.scheduledTasks.map((t: any) => `${esc(t.name)}: ${esc(t.state)}, last ${esc(t.lastRunTime ? ago(t.lastRunTime) : 'never')}${t.lastResult ? ` (result ${esc(t.lastResult)})` : ''}`).join('<br>') || '<span class="muted">none seen in the last scan</span>'}</dd>
         <dt>Last deployment</dt><dd>${s.lastDeployments[0] ? `${esc(s.lastDeployments[0].action)} ${esc(s.lastDeployments[0].outcome)} by ${esc(s.lastDeployments[0].by)}, ${esc(ago(s.lastDeployments[0].at))}` : '<span class="muted">none through the factory</span>'}</dd></dl></div></div>
+      ${runtimeCard(a, s)}
       <div class="card"><h2>Deployments</h2>${s.lastDeployments.length ? `<table><tr><th>When</th><th>Action</th><th>Outcome</th><th>By</th><th>Files</th><th>Snapshot</th><th>Job</th></tr>${s.lastDeployments.map((x: any) => `<tr><td>${esc(when(x.at))}</td><td>${esc(x.action)}</td><td><span class="chip ${x.outcome === 'succeeded' ? 'ok' : 'bad'}">${esc(x.outcome)}</span></td><td>${esc(x.by)}</td><td>+${x.filesAdded} / ~${x.filesChanged}</td><td class="mono">${esc(x.snapshot)}</td><td><a href="#/chat/${esc(x.job)}">open</a></td></tr>`).join('')}</table>` : '<div class="muted">Nothing has been published through the factory.</div>'}</div>
       <div class="card"><h2>Backups</h2>${s.backups.length ? `<table><tr><th>Snapshot</th><th>Taken</th><th>Files</th><th>Verified</th><th></th></tr>${s.backups.map((b: any) => `<tr><td class="mono">${esc(b.id)}</td><td>${esc(when(b.createdAt))}</td><td>${b.files}</td><td>${b.verified ? '<span class="chip ok">yes</span>' : '<span class="chip bad">no</span>'}</td><td><button class="btn sm danger" data-rollback="${esc(b.id)}" ${can('releaser') && a.allowedActions.includes('rollback') && a.status === 'managed' ? '' : 'disabled'}>Roll back to this</button></td></tr>`).join('')}</table>` : '<div class="muted">No snapshots yet. One is taken and verified before every publish.</div>'}</div>
       <div class="card"><h2>Codebase profile</h2>${profile ? `<div class="md">${md(profile)}</div>` : '<div class="muted">Not analysed yet. <b>Analyse codebase</b> has the agent read the code and record what a maintainer needs: stack, layout, entry points, build, tests, deployment shape and risks. Later jobs on this application start from that profile.</div>'}</div></div>`;
@@ -234,6 +375,22 @@ export function catalogView(root: HTMLElement, id?: string): () => void {
       if (job) location.hash = `#/chat/${job.id}`;
     };
     $('#change', root).onclick = () => changeDialog(a.id);
+    $$('[data-rt]', root).forEach((b) => (b.onclick = async () => {
+      const action = b.dataset.rt!;
+      if (action === 'configure') return runtimeDialog(a);
+      if (action !== 'status') return operation(`/api/catalog/${a.id}/runtime`, { action });
+      const job = await attempt(() => api('POST', `/api/catalog/${a.id}/runtime`, { action, idempotencyKey: `st-${Date.now()}` }));
+      if (!job) return;
+      b.textContent = 'Checking…';
+      const poll = window.setInterval(async () => {
+        const info = await api('GET', `/api/jobs/${job.id}`).catch(() => undefined);
+        if (!info || isActive(info.job.state)) return;
+        clearInterval(poll);
+        if (info.job.state !== 'succeeded') toast(info.job.error ?? 'The status check did not finish.', true);
+        void detail();
+      }, 800);
+    }));
+    $('#settings', root).onclick = () => settingsDialog(a, s.runtime?.lastKnown?.settingsKeys ?? []);
     const useSug = $('#useSug', root);
     if (useSug) useSug.onclick = () => appDialog({ ...a, type: sug.type ?? a.type, buildCommands: sug.buildCommands ?? a.buildCommands, testCommands: sug.testCommands ?? a.testCommands, artifactDir: sug.artifactDir ?? a.artifactDir, healthCheck: sug.healthCheckUrl ? { url: sug.healthCheckUrl } : a.healthCheck }, ['Fields below are pre-filled with the suggestion. Check each before saving.'], detail);
     $$('[data-rollback]', root).forEach((b) => (b.onclick = async () => {
@@ -356,12 +513,31 @@ export function auditView(root: HTMLElement): () => void {
 
 export function settingsView(root: HTMLElement): () => void {
   const load = async () => {
-    const [health, users] = await Promise.all([api('GET', '/api/health'), can('admin') ? api('GET', '/api/users') : Promise.resolve(undefined)]).catch(() => [undefined, undefined]);
+    const [health, users, folders] = await Promise.all([api('GET', '/api/health'), can('admin') ? api('GET', '/api/users') : Promise.resolve(undefined), can('developer') ? api('GET', '/api/folders') : Promise.resolve(undefined)]).catch(() => [undefined, undefined, undefined]);
     root.innerHTML = `<div class="page"><div class="page-head"><div><h1>Settings</h1></div></div>
-      <div class="card"><h2>Service</h2><dl class="kv"><dt>Control plane</dt><dd><span class="chip ok">up</span> ${S.flags.insecureHttp ? '<span class="chip warn">plain HTTP</span>' : '<span class="chip ok">HTTPS</span>'}</dd><dt>Worker</dt><dd>${health?.worker.alive ? '<span class="chip ok">alive</span>' : '<span class="chip bad">no heartbeat</span>'} heartbeat ${esc(health?.worker.heartbeatAgeSeconds ?? '?')} s ago · ${esc(health?.worker.running ?? 0)} running · queue ${esc(health?.worker.queueDepth ?? 0)}</dd><dt>Mode</dt><dd>${S.flags.demo ? '<span class="chip info">demo: scripted model, sample inventory</span>' : 'live model'}</dd><dt>Salesforce orgs</dt><dd>${S.orgs.map((o) => `<span class="chip">${esc(o)}</span>`).join(' ') || '<span class="muted">none registered (read-only tools will refuse)</span>'}</dd><dt>Allowed folders</dt><dd>${S.roots.map((r) => `<span class="mono">${esc(r)}</span>`).join('<br>') || '<span class="muted">none</span>'}</dd><dt>Signed in</dt><dd>${esc(S.user?.name)} · ${esc(S.user?.role)}</dd></dl><p class="small muted" style="margin-bottom:0">Folders, org aliases, TLS and limits live in <span class="mono">factory.config.json</span> on the server, not in this page, so a signed-in session cannot widen its own reach.</p></div>
+      <div class="card"><h2>Service</h2><dl class="kv"><dt>Control plane</dt><dd><span class="chip ok">up</span> ${S.flags.insecureHttp ? '<span class="chip warn">plain HTTP</span>' : '<span class="chip ok">HTTPS</span>'}</dd><dt>Worker</dt><dd>${health?.worker.alive ? '<span class="chip ok">alive</span>' : '<span class="chip bad">no heartbeat</span>'} heartbeat ${esc(health?.worker.heartbeatAgeSeconds ?? '?')} s ago · ${esc(health?.worker.running ?? 0)} running · queue ${esc(health?.worker.queueDepth ?? 0)}</dd><dt>Mode</dt><dd>${S.flags.demo ? '<span class="chip info">demo: scripted model, sample inventory</span>' : 'live model'}</dd><dt>Salesforce orgs</dt><dd>${S.orgs.map((o) => `<span class="chip">${esc(o)}</span>`).join(' ') || '<span class="muted">none registered (read-only tools will refuse)</span>'}</dd><dt>Signed in</dt><dd>${esc(S.user?.name)} · ${esc(S.user?.role)}</dd></dl><p class="small muted" style="margin-bottom:0">Org aliases, TLS, limits and the outer folder limit live in <span class="mono">factory.config.json</span> on the server, so a signed-in session cannot widen them.</p></div>
+      ${folders ? `<div class="card"><h2>Folders the factory may use</h2>
+        <dl class="kv"><dt>Fixed</dt><dd>${folders.fixed.map((r: string) => `<span class="mono">${esc(r)}</span>`).join('<br>') || '<span class="muted">none</span>'} <span class="small muted">(allowedRoots in factory.config.json)</span></dd>
+        <dt>Outer limit</dt><dd>${folders.limit.map((r: string) => `<span class="mono">${esc(r)}</span>`).join('<br>') || '<span class="muted">not set: folders cannot be approved here</span>'} <span class="small muted">(folderLimit; Windows, program, secrets and factory folders are always refused)</span></dd></dl>
+        <table><tr><th>Approved folder</th><th>By</th><th>Note</th><th>Used by</th><th></th></tr>${folders.approved.map((f: any) => `<tr><td class="mono">${esc(f.path)}${f.problem ? `<div class="small" style="color:var(--bad)">Not in force: ${esc(f.problem)}</div>` : ''}</td><td class="small">${esc(f.by)}<br>${esc(ago(f.at))}</td><td class="small">${esc(f.note ?? '')}</td><td class="small">${f.usedBy.map(esc).join(', ') || '<span class="muted">nothing</span>'}</td><td>${can('releaser') ? `<button class="btn sm danger" data-revoke="${esc(f.path)}" ${f.usedBy.length ? 'disabled title="Still used by catalog entries"' : ''}>Revoke</button>` : ''}</td></tr>`).join('') || '<tr><td colspan="5" class="muted">None approved yet.</td></tr>'}</table>
+        ${can('releaser') && folders.limit.length ? `<h3 style="margin:16px 0 8px">Approve a folder</h3><div class="grid2">${field('Folder', 'fPath', '', 'full path of the application\'s own folder, e.g. D:\\Sites\\MyApp')}${field('Note', 'fNote', '', 'what it is for')}</div><button class="btn primary" id="approveFolder">Approve folder</button>` : ''}</div>` : ''}
       ${users ? `<div class="card"><h2>Users</h2><table><tr><th>Name</th><th>Role</th><th>Applications</th><th></th></tr>${users.map((u: any) => `<tr><td><b>${esc(u.name)}</b></td><td>${esc(u.role)}</td><td>${esc(u.apps.join(', '))}</td><td>${u.name === S.user?.name ? '' : `<button class="btn sm danger" data-deluser="${esc(u.name)}">Remove</button>`}</td></tr>`).join('')}</table>
         <h3 style="margin:16px 0 8px">Add or update a user</h3><div class="grid3">${field('Name', 'uName')}${select('Role', 'uRole', S.roles, 'investigator')}${field('Applications', 'uApps', '*', 'IDs, comma separated; * for all')}</div><label class="f"><span>Password <small>— at least 12 characters; leave empty to keep an existing user's password</small></span><input type="password" name="uPass" autocomplete="new-password"></label><button class="btn primary" id="saveUser">Save user</button>
         <p class="small muted">viewer reads · investigator asks and scans · developer raises change requests and approves edits, commands and skills · releaser approves publish and rollback · admin approves catalog entries and manages rules and users.</p></div>` : ''}</div>`;
+    const approve = $('#approveFolder', root);
+    if (approve) approve.onclick = async () => {
+      const p = val(root, 'fPath').trim();
+      if (!p) return toast('Give the folder path.', true);
+      if (!confirm(`Let the factory read, back up and publish into\n\n${p}\n\nand everything under it? This is recorded in the audit log.`)) return;
+      if (await approveFolder(p, val(root, 'fNote'))) void load();
+    };
+    $$('[data-revoke]', root).forEach((b) => (b.onclick = async () => {
+      if (!confirm(`Revoke ${b.dataset.revoke}? The factory will refuse it again.`)) return;
+      const list = await attempt(() => api('POST', '/api/folders/revoke', { path: b.dataset.revoke }), 'Revoked.');
+      if (!list) return;
+      S.roots = S.roots.filter((r) => r.toLowerCase() !== b.dataset.revoke!.toLowerCase());
+      void load();
+    }));
     const save = $('#saveUser', root);
     if (save) save.onclick = async () => {
       if (await attempt(() => api('POST', '/api/users', { name: val(root, 'uName'), role: val(root, 'uRole'), apps: val(root, 'uApps').split(',').map((x) => x.trim()).filter(Boolean), password: $<HTMLInputElement>('[name=uPass]', root).value || undefined }), 'User saved.')) void load();

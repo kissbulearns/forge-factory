@@ -48,17 +48,18 @@ export function writeAtomic(abs: string, text: string): void {
   fs.mkdirSync(path.dirname(abs), { recursive: true });
   const tmp = `${abs}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
   fs.writeFileSync(tmp, text, 'utf8');
-  // On Windows a rename fails while another process has the target open; retry briefly.
+  // On Windows a rename fails while another process (a reader, the antivirus) has the target open; retry with a growing pause, about 2 s in all.
   for (let i = 0; ; i++) {
     try {
       fs.renameSync(tmp, abs);
       return;
     } catch (e) {
-      if (i >= 20) {
+      const code = (e as NodeJS.ErrnoException).code;
+      if (i >= 25 || !['EPERM', 'EACCES', 'EBUSY'].includes(code ?? '')) {
         fs.rmSync(tmp, { force: true });
         throw e;
       }
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15);
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.min(15 + i * 10, 150));
     }
   }
 }

@@ -6,7 +6,7 @@ import type { AppEntry } from './catalog';
 import type { FactoryConfig } from './config';
 import SCRIPT from './inventory.ps1';
 import { redactDeep } from './redact';
-import { newId, Store } from './store';
+import { newId, Store, writeAtomic } from './store';
 
 export interface RawInventory {
   host: string;
@@ -14,6 +14,8 @@ export interface RawInventory {
   iisAvailable: boolean;
   sites: { name: string; id: number; state: string; physicalPath: string; appPool: string; bindings: string[]; applications: { path: string; physicalPath: string; appPool: string }[] }[];
   appPools: { name: string; state: string; runtime: string; pipeline: string; identityType: string; identityUser: string }[];
+  /** Tasks whose author is not in inventory.taskAuthors: counted, nothing else read. */
+  tasksNotRead?: number;
   tasks: { name: string; path: string; state: string; author: string; principal: string; actions: { execute: string; arguments: string; workingDirectory: string }[]; triggers: string[]; lastRunTime: string; nextRunTime: string; lastResult: number | null }[];
   errors: string[];
 }
@@ -70,10 +72,25 @@ export interface InventoryResult {
   appPools: (RawInventory['appPools'][number] & { usedBy: string[] })[];
   tasks: TaskRecord[];
   excluded: { name: string; path: string; reason: string }[];
+  /** How many tasks were not read because their author is not in inventory.taskAuthors. */
+  tasksNotRead: number;
+  taskAuthors: string[];
   unmapped: { kind: string; name: string; why: string }[];
 }
 
-/** Runs the fixed read-only script. The script text goes in on stdin, so no script file needs an execution policy. */
+/**
+ * Runs the fixed read-only script from a file the worker owns, rewritten whenever it differs from the
+ * bundled copy. (Piped to "powershell -Command -", a script is read line by line and multi-line blocks never run.)
+ */
+const AUTHOR_PATTERN = /^[A-Za-z0-9 _.\-\\*?$@]{1,100}$/;
+
+function inventoryScript(cfg: FactoryConfig): string {
+  const file = path.join(cfg.dataDir, 'inventory', 'forge-inventory.ps1');
+  const text = SCRIPT.replace(/\r?\n/g, '\r\n');
+  if (!fs.existsSync(file) || fs.readFileSync(file, 'utf8') !== text) writeAtomic(file, text);
+  return file;
+}
+
 export function collect(cfg: FactoryConfig, onProgress: (text: string) => void, signal?: AbortSignal): Promise<{ raw: RawInventory; sample: boolean }> {
   if (process.platform !== 'win32') {
     if (cfg.demo) {
@@ -83,8 +100,12 @@ export function collect(cfg: FactoryConfig, onProgress: (text: string) => void, 
     return Promise.reject(new Error('The inventory reads IIS and Task Scheduler, so it runs only on Windows. Start the factory with --demo to see sample data on another system.'));
   }
   onProgress('Reading IIS sites, application pools and scheduled tasks (read-only)…');
+  const file = inventoryScript(cfg);
+  const authors = cfg.inventory.taskAuthors ?? [];
+  for (const a of authors) if (!AUTHOR_PATTERN.test(a)) return Promise.reject(new Error(`inventory.taskAuthors: "${a}" is not a plain author pattern such as DOMAIN\\*.`));
   return new Promise((resolve, reject) => {
-    const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-NoLogo', '-Command', '-'], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+    const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-NoLogo', '-File', file], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+    child.stdin.end(JSON.stringify({ taskAuthors: authors, taskFolders: [cfg.runtime.taskFolder.replace(/[*?[\]]/g, '')] }));
     let out = '';
     let err = '';
     const timer = setTimeout(() => child.kill(), 180_000);
@@ -106,7 +127,6 @@ export function collect(cfg: FactoryConfig, onProgress: (text: string) => void, 
         reject(new Error(`The inventory script returned no usable result. ${err.trim().split('\n')[0] ?? ''}`.trim()));
       }
     });
-    child.stdin.end(SCRIPT);
   });
 }
 
@@ -254,6 +274,8 @@ export function analyse(raw: RawInventory, cfg: FactoryConfig, apps: AppEntry[],
     appPools: pools.map((p) => ({ ...p, usedBy: poolUsers.get(p.name) ?? [] })),
     tasks: taskRecords,
     excluded,
+    tasksNotRead: Number(data.tasksNotRead) || 0,
+    taskAuthors: cfg.inventory.taskAuthors ?? [],
     unmapped,
   };
 }
@@ -266,10 +288,38 @@ export function saveInventory(store: Store, inv: InventoryResult): void {
 
 export const latestInventory = (store: Store): InventoryResult | undefined => store.readJson<InventoryResult | undefined>('inventory/latest.json', undefined);
 
+/**
+ * The stored scan, matched against the catalog as it is now: an entry added after the scan maps its item,
+ * and what the entry records (such as the source folder) replaces what the scan could not know.
+ */
+export function withCatalog(inv: InventoryResult, apps: AppEntry[]): InventoryResult {
+  const fromScan = (key: string) => apps.find((a) => a.discoveredFrom === `${inv.id} ${key}` || (a.discoveredFrom ?? '').endsWith(` ${key}`));
+  const describe = <T extends SiteRecord | TaskRecord>(r: T, app: AppEntry | undefined): T => {
+    if (!app) return { ...r, catalogId: undefined };
+    const evidence = [...r.candidate.evidence, `Catalog entry ${app.id} (${app.status}) records source ${app.sourcePath ?? 'unmapped'} and published ${app.publishedPath ?? 'unmapped'}.`];
+    const uncertain = app.sourcePath ? r.candidate.uncertain.filter((u) => !/source folder is unknown|also the source/i.test(u)) : r.candidate.uncertain;
+    return { ...r, catalogId: app.id, candidate: { ...r.candidate, evidence, uncertain } };
+  };
+  const sites = inv.sites.map((s) =>
+    describe(
+      s,
+      apps.find((a) => (a.publishedPath && s.physicalPath && fold(a.publishedPath) === fold(s.physicalPath)) || (a.iis?.site === s.site && (a.iis.application || '/') === s.application)) ?? fromScan(s.key),
+    ),
+  );
+  const tasks = inv.tasks.map((t) => describe(t, apps.find((a) => a.tasks?.some((x) => x.name.toLowerCase() === t.name.toLowerCase())) ?? fromScan(t.key)));
+  const unmapped: InventoryResult['unmapped'] = [
+    ...sites.filter((r) => !r.catalogId).map((r) => ({ kind: 'IIS application', name: `${r.site}${r.application === '/' ? '' : r.application}`, why: 'Not in the application catalog.' })),
+    ...tasks.filter((r) => !r.catalogId).map((r) => ({ kind: 'Scheduled task', name: `${r.path}${r.name}`, why: 'Not in the application catalog.' })),
+    ...apps.filter((a) => !a.sourcePath).map((a) => ({ kind: 'Catalog entry', name: a.name, why: 'No source folder recorded.' })),
+    ...apps.filter((a) => !a.publishedPath && a.type !== 'salesforce').map((a) => ({ kind: 'Catalog entry', name: a.name, why: 'No published folder recorded.' })),
+  ];
+  return { ...inv, sites, tasks, unmapped };
+}
+
 /** Bounded text for the model and the transcript. */
 export function summarise(inv: InventoryResult, max = 60): string {
   const lines = [
-    `SUMMARY: ${inv.sites.length} IIS application${inv.sites.length === 1 ? '' : 's'} across ${new Set(inv.sites.map((s) => s.site)).size} site(s), ${inv.appPools.length} application pool(s), ${inv.tasks.length} scheduled task(s) kept and ${inv.excluded.length} system task(s) set aside; ${inv.unmapped.length} item(s) unmapped.`,
+    `SUMMARY: ${inv.sites.length} IIS application${inv.sites.length === 1 ? '' : 's'} across ${new Set(inv.sites.map((s) => s.site)).size} site(s), ${inv.appPools.length} application pool(s), ${inv.tasks.length} scheduled task(s) kept and ${inv.excluded.length} system task(s) set aside${inv.tasksNotRead ? `; ${inv.tasksNotRead} task(s) by other authors were not read (only ${inv.taskAuthors.join(', ')})` : ''}; ${inv.unmapped.length} item(s) unmapped.`,
     `Host ${inv.host}, collected ${inv.collectedAt}.${inv.sample ? ' THIS IS BUILT-IN SAMPLE DATA, NOT A SCAN OF THIS MACHINE.' : ''}`,
   ];
   if (!inv.iisAvailable) lines.push('IIS could not be read.');

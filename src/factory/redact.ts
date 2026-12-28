@@ -10,6 +10,8 @@ const PATTERNS: Array<[RegExp, string]> = [
   [/\b([a-z][a-z0-9+.-]*:\/\/[^\s:/@]+):[^\s@/]+@/gi, '$1:[REDACTED]@'],
   // Password=...; in a connection string.
   [/\b(password|pwd|client[_-]?secret|api[_-]?key|access[_-]?token|refresh[_-]?token|secret|security[_-]?token|accessToken|sfdxAuthUrl)("?\s*[:=]\s*"?)([^\s"';,}]{4,})/gi, '$1$2[REDACTED]'],
+  // NAME_PASSWORD=value lines of a .env file (the rule above needs a word boundary, which "_" defeats). Only the NAME=value form, so code is left alone.
+  [/^(\s*(?:export\s+)?[A-Z0-9_]*(?:PASSWORD|PASSWD|PWD|SECRET|TOKEN|API_?KEY|PRIVATE_?KEY|CONN(?:ECTION)?_?STR(?:ING)?)[A-Z0-9_]*=)("[^"\n]*"|'[^'\n]*'|[^\s#]+)/gm, '$1[REDACTED]'],
   [/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g, '[REDACTED-PRIVATE-KEY]'],
   [/\bforce:\/\/[^\s"']+/g, '[REDACTED-AUTH-URL]'],
 ];

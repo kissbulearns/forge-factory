@@ -6,8 +6,8 @@ import { execCommand } from '../core/exec';
 import { AzureOpenAIClient, LlmClient } from '../core/llm';
 import { systemPrompt } from '../core/prompt';
 import { loadRules, Rule } from '../core/rules';
-import { newSessionState, Tool } from '../core/tools';
-import { AbortError, ApprovalDecision, ApprovalKind, ApprovalRequest, ChatMessage, CommandResult, defaultPolicy, Host, newId, Policy, Todo, UiItem, Usage } from '../core/types';
+import { newSessionState, RejectedError, Tool } from '../core/tools';
+import { AbortError, ApprovalDecision, ApprovalKind, ApprovalRequest, ChatMessage, CommandResult, defaultPolicy, filesBlock, Host, newId, Policy, Todo, UiItem, Usage } from '../core/types';
 import { Audit } from './audit';
 import { AppEntry, Catalog, describeApp } from './catalog';
 import type { FactoryConfig } from './config';
@@ -18,9 +18,10 @@ import { APPROVAL_ROLE, EventLog, isActive, Job, JobStore, Requirements, Stage, 
 import { runChange, runRollback } from './pipeline';
 import { pgPrompt } from './postgres';
 import { redact } from './redact';
+import { provisionApp, runtimeAction, runtimePrompt, runtimeState, startAfterBoot, writeAppSettings } from './runtime';
 import { connectionMode } from './salesforce';
 import { Skills } from './skills';
-import { now, readJson, Store, writeJsonAtomic } from './store';
+import { isSafeId, now, readJson, Store, writeJsonAtomic } from './store';
 import { OperatorRules } from './userRules';
 import { canSeeApp, Users } from './users';
 
@@ -136,7 +137,7 @@ export interface Run {
   stage(stage: Stage, status: 'started' | 'passed' | 'failed' | 'changes' | 'skipped', summary?: string): void;
   /** A stand-alone approval card. Resolves to the decision; never throws on reject. */
   ask(kind: ApprovalKind, card: { title: string; detail?: string; output?: string; danger?: boolean; reason?: string }): Promise<ApprovalDecision & { by: string }>;
-  agent(opts: { root: string; mode: 'agent' | 'ask'; app?: AppEntry; role?: string; context?: string; policy?: Partial<Policy>; extraTools?: Tool[]; messages?: ChatMessage[]; onCheckpoint?: (m: ChatMessage[]) => void }): Agent;
+  agent(opts: { root: string; mode: 'agent' | 'ask'; app?: AppEntry; role?: string; context?: string; policy?: Partial<Policy>; extraTools?: Tool[]; messages?: ChatMessage[]; onCheckpoint?: (m: ChatMessage[]) => void; reasoningEffort?: string }): Agent;
 }
 
 export class Worker {
@@ -188,8 +189,20 @@ export class Worker {
   start(): void {
     this.recover(true);
     this.heartbeat();
-    this.timers.push(setInterval(() => this.tick(), 400), setInterval(() => this.heartbeat(), 3000), setInterval(() => this.recover(false), 10_000));
+    // A timer callback that throws would end the worker; a missed beat or tick is retried on the next one.
+    const every = (name: string, ms: number, fn: () => void) =>
+      setInterval(() => {
+        try {
+          fn();
+        } catch (e) {
+          console.error(`[worker] ${name} failed, retrying on the next interval: ${(e as Error).message}`);
+        }
+      }, ms);
+    this.timers.push(every('tick', 400, () => this.tick()), every('heartbeat', 3000, () => this.heartbeat()), every('recovery', 10_000, () => this.recover(false)));
     this.audit.record('worker', 'worker.started', { detail: { identity: this.identity, demo: this.cfg.demo } });
+    startAfterBoot(this.cfg, this.store, this.catalog, this.audit)
+      .then((ids) => ids.length && console.log(`Started after the server restart: ${ids.join(', ')}`))
+      .catch((e) => console.error(`Starting applications after the server restart failed: ${(e as Error).message}`));
   }
 
   stop(): void {
@@ -204,8 +217,27 @@ export class Worker {
     }
   }
 
+  /** Settings submitted for a job that never ran must not stay on disk. */
+  private sweepSecretInbox(): void {
+    const dir = this.store.p('inbox-secrets');
+    let names: string[] = [];
+    try {
+      names = fs.readdirSync(dir);
+    } catch {
+      return;
+    }
+    for (const n of names) {
+      try {
+        if (Date.now() - fs.statSync(`${dir}/${n}`).mtimeMs > 24 * 3600_000) fs.rmSync(`${dir}/${n}`, { force: true });
+      } catch {
+        // Gone already.
+      }
+    }
+  }
+
   /** A job left running by a worker that is gone goes to waiting_for_retry and back on the queue. */
   private recover(boot: boolean): void {
+    this.sweepSecretInbox();
     for (const id of this.jobs.active()) {
       if (this.running.has(id)) continue;
       const job = this.jobs.get(id);
@@ -317,6 +349,7 @@ export class Worker {
       if (job.kind === 'inventory') await this.runInventory(run);
       else if (job.kind === 'change') await runChange(run);
       else if (job.kind === 'rollback') await runRollback(run);
+      else if (job.kind === 'operation') await this.runOperation(run);
       else await this.runChat(run);
 
       host.flush();
@@ -357,12 +390,14 @@ export class Worker {
       this.skills.indexPrompt(),
       this.cfg.salesforce.orgs.length ? `# Salesforce\nRegistered read-only org aliases: ${this.cfg.salesforce.orgs.map((o) => `${o} (via ${connectionMode(this.cfg, o)})`).join(', ')}. Use sf_describe and sf_query; whether the Salesforce CLI is installed does not matter to you.` : '# Salesforce\nNo org alias is registered, so sf_describe and sf_query will refuse.',
       pgPrompt(this.cfg),
+      runtimePrompt(this.cfg),
       o.context ?? '',
     ].filter(Boolean).join('\n\n');
     const policy: Policy = { ...defaultPolicy(), contextWindow: this.cfg.model.contextWindow, protectedPaths: app?.rules.protectedPaths ?? [], ...o.policy };
     const ext: FactoryExt = { cfg: this.cfg, store: this.store, catalog: this.catalog, skills: this.skills, jobs: this.jobs, job, audit: this.audit, canSee: (appId) => canSeeApp(owner, appId) };
+    const effort = o.reasoningEffort;
     return new Agent({
-      llm: client,
+      llm: effort ? { chat: (req) => client.chat({ ...req, reasoningEffort: effort }) } : client,
       host: run.host,
       root: o.root,
       policy,
@@ -401,12 +436,73 @@ export class Worker {
       const inbox = this.jobs.inbox(job.id);
       if (job.inboxCursor >= inbox.length) break;
       const msg = inbox[job.inboxCursor];
-      run.host.upsert({ kind: 'user', id: `u_${job.inboxCursor}`, text: msg.text });
-      const reply = await agent.run(msg.text);
+      const att = this.jobs.attachmentsOf(job.id, msg);
+      run.host.upsert({ kind: 'user', id: `u_${job.inboxCursor}`, text: msg.text, images: att.images.length ? att.images : undefined, files: msg.files });
+      const reply = await agent.run(msg.text + filesBlock(att.files), att.images);
       job.inboxCursor++;
       job.result = reply.replace(/\s+/g, ' ').slice(0, 300);
       this.jobs.save(job);
     }
+  }
+
+  /** Operations started from the browser: create an application, a runtime action, or the application's settings. No model. */
+  private async runOperation(run: Run): Promise<void> {
+    const { job } = run;
+    const p = (job.params ?? {}) as Record<string, any>;
+    job.inboxCursor = this.jobs.inbox(job.id).length;
+    run.host.upsert({ kind: 'user', id: 'u_0', text: job.title });
+    if (p.op === 'provision') {
+      const app = provisionApp(this.cfg, this.catalog, { ...p.input, owner: job.owner });
+      this.audit.record(job.owner, 'catalog.provisioned', { target: app.id, correlationId: job.id, detail: { sourcePath: app.sourcePath, publishedPath: app.publishedPath } });
+      job.appId = app.id;
+      job.result = `Created draft entry ${app.id}.`;
+      run.say(`**Created ${app.name}** as a draft catalog entry \`${app.id}\`.\n\n- Source folder: \`${app.sourcePath}\`\n- Published folder: \`${app.publishedPath}\`\n\nNext: an administrator approves the entry on its [catalog page](#/catalog/${app.id}); then raise a change request on it describing what to build.`);
+      return;
+    }
+    const app = job.appId ? this.catalog.get(job.appId) : undefined;
+    if (!app) throw new Error('This operation has no application, or it is no longer in the catalog.');
+    if (p.op === 'runtime') {
+      try {
+        const { text } = await runtimeAction(
+          {
+            cfg: this.cfg, store: this.store, catalog: this.catalog, audit: this.audit, actor: job.owner, jobId: job.id, signal: run.signal,
+            progress: (t) => run.host.progress(t),
+            approve: async (preview, reason, danger) => {
+              const d = await run.ask('runtime', { title: `${String(p.action).replace(/^./, (c) => c.toUpperCase())} ${app.name}`, output: preview, reason, danger });
+              if (d.decision === 'reject') throw new RejectedError(`Rejected by ${d.by || 'the approver'}${d.feedback ? `: ${d.feedback}` : ''}.`);
+            },
+          },
+          app.id,
+          p.action,
+          p.input ?? {},
+        );
+        job.result = text.split('\n')[0].slice(0, 300);
+        run.say(text);
+      } catch (e) {
+        if (!(e instanceof RejectedError)) throw e;
+        job.result = e.feedback ?? 'Rejected.';
+        run.say(`**Not done.** ${job.result}`);
+      }
+      return;
+    }
+    if (p.op === 'settings') {
+      if (!isSafeId(p.token)) throw new Error('Bad settings reference.');
+      const file = this.store.p('inbox-secrets', `${p.token}.json`);
+      try {
+        const body = readJson<{ set?: Record<string, string>; remove?: string[] } | null>(file, null);
+        if (!body) throw new Error('The submitted settings are gone (already applied, or the worker restarted). Submit them again.');
+        const keys = writeAppSettings(this.cfg, app, body.set ?? {}, body.remove ?? []);
+        this.audit.record(job.owner, 'app.settings', { target: app.id, correlationId: job.id, detail: { set: Object.keys(body.set ?? {}), removed: body.remove ?? [] } });
+        const st = runtimeState(this.store, app.id);
+        writeJsonAtomic(this.store.p('runtime', `${app.id}.json`), { ...(st ?? { at: now(), by: job.owner, action: 'status' }), settingsKeys: keys });
+        job.result = `Saved ${Object.keys(body.set ?? {}).length} setting(s) for ${app.name}.`;
+        run.say(`**Saved the settings of ${app.name}** in \`${app.publishedPath}\\.env\`. Values are not shown or logged. Settings there now: ${keys.map((k) => `\`${k}\``).join(', ') || 'none'}.${app.runtime?.kind === 'service' ? ' A running service reads them when it starts: stop and start it to apply them.' : ''}`);
+      } finally {
+        fs.rmSync(file, { force: true });
+      }
+      return;
+    }
+    throw new Error(`Unknown operation "${p.op}".`);
   }
 
   /** Inventory jobs use no model: the fixed read-only scan, then stored, bounded results. */

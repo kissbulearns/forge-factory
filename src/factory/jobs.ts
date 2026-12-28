@@ -1,5 +1,5 @@
 import * as fs from 'node:fs';
-import type { ApprovalKind, Todo, UiItem, Usage } from '../core/types';
+import type { ApprovalKind, Attachments, Todo, UiItem, Usage } from '../core/types';
 import { emptyUsage } from '../core/types';
 import { redactDeep } from './redact';
 import type { Role } from './users';
@@ -7,7 +7,7 @@ import { appendLine, isSafeId, newId, now, readJson, readLines, sha256, Store, w
 
 export const JOB_STATES = ['queued', 'running', 'waiting_for_approval', 'waiting_for_retry', 'succeeded', 'failed', 'cancelled', 'rollback_required', 'rolled_back'] as const;
 export type JobState = (typeof JOB_STATES)[number];
-export type JobKind = 'chat' | 'inventory' | 'analyze' | 'change' | 'rollback';
+export type JobKind = 'chat' | 'inventory' | 'analyze' | 'change' | 'rollback' | 'operation';
 export const STAGES = ['intake', 'spec', 'build', 'gate', 'review', 'approval', 'publish', 'done'] as const;
 export type Stage = (typeof STAGES)[number];
 
@@ -92,8 +92,10 @@ export const APPROVAL_ROLE: Record<ApprovalKind, Role> = {
   edit: 'developer',
   skill: 'developer',
   catalog: 'admin',
+  provision: 'developer',
   publish: 'releaser',
   rollback: 'releaser',
+  runtime: 'releaser',
 };
 
 export class JobStore {
@@ -110,7 +112,7 @@ export class JobStore {
   }
 
   /** Called by the control plane. An idempotency key makes a repeated submit return the first job. */
-  create(input: { kind: JobKind; title: string; owner: string; appId?: string; mode: 'ask' | 'agent'; prompt: string; params?: Record<string, unknown>; idempotencyKey?: string }): Job {
+  create(input: { kind: JobKind; title: string; owner: string; appId?: string; mode: 'ask' | 'agent'; prompt: string; params?: Record<string, unknown>; idempotencyKey?: string; attachments?: Attachments }): Job {
     const keyFile = input.idempotencyKey ? this.store.p('idempotency', sha256(`${input.owner}:${input.idempotencyKey}`)) : undefined;
     if (keyFile && fs.existsSync(keyFile)) {
       const prior = this.get(fs.readFileSync(keyFile, 'utf8').trim());
@@ -134,7 +136,7 @@ export class JobStore {
     };
     fs.mkdirSync(this.dir(job.id, 'approvals'), { recursive: true });
     writeJsonAtomic(this.dir(job.id, 'job.json'), job);
-    this.addMessage(job.id, input.owner, input.prompt);
+    this.addMessage(job.id, input.owner, input.prompt, input.attachments);
     if (keyFile) fs.writeFileSync(keyFile, job.id);
     return job;
   }
@@ -178,13 +180,31 @@ export class JobStore {
 
   // ---- Control files written by the control plane, read by the worker ----
 
-  addMessage(id: string, from: string, text: string): void {
-    appendLine(this.dir(id, 'inbox.jsonl'), { ts: now(), from, text });
+  /**
+   * Attachments are written before the message line, so the worker never sees a message without them.
+   * Each attached file is also kept as a job file, where the transcript can open it.
+   */
+  addMessage(id: string, from: string, text: string, att?: Attachments): void {
+    let attachments: number | undefined;
+    let files: string[] | undefined;
+    if (att && (att.images.length || att.files.length)) {
+      attachments = this.inbox(id).length;
+      files = att.files.map((f, i) => `attachment-${attachments}-${i + 1}-${f.name.replace(/[^A-Za-z0-9_.-]/g, '_').slice(0, 50)}${/\.(txt|md|csv|log)$/i.test(f.name) ? '' : '.txt'}`);
+      att.files.forEach((f, i) => this.writeFile(id, files![i], f.text));
+      writeJsonAtomic(this.dir(id, 'attachments', `${attachments}.json`), att);
+    }
+    appendLine(this.dir(id, 'inbox.jsonl'), { ts: now(), from, text, attachments, files });
     fs.writeFileSync(this.store.p('queue', id), now());
   }
 
-  inbox(id: string): { ts: string; from: string; text: string }[] {
+  inbox(id: string): { ts: string; from: string; text: string; attachments?: number; files?: string[] }[] {
     return readLines(this.dir(id, 'inbox.jsonl'));
+  }
+
+  /** The images and file texts sent with one inbox message. */
+  attachmentsOf(id: string, msg: { attachments?: number }): Attachments {
+    if (msg.attachments === undefined || !Number.isInteger(msg.attachments)) return { images: [], files: [] };
+    return readJson<Attachments>(this.dir(id, 'attachments', `${msg.attachments}.json`), { images: [], files: [] });
   }
 
   queued(): string[] {

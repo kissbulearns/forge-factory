@@ -34,6 +34,8 @@ async function boot(): Promise<void> {
   S.csrf = s.csrf;
   S.orgs = s.salesforceOrgs ?? [];
   S.roots = s.allowedRoots ?? [];
+  S.newApps = !!s.newApps;
+  S.portRange = s.portRange ?? null;
   S.roles = s.roles ?? S.roles;
   await refreshApps();
   shell();

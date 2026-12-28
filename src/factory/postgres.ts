@@ -24,6 +24,12 @@ export interface PgConnection {
   description?: string;
   maxRows?: number;
   timeoutMs?: number;
+  /**
+   * Columns no ad-hoc query may touch, as "schema.table.column" or "table.column"; "*" is a wildcard in any
+   * part. A query is refused when PostgreSQL's own plan for it reads one of them in any way (selected,
+   * renamed, inside an expression, in a filter or sort, or through a whole-row reference).
+   */
+  protectedColumns?: string[];
 }
 export interface PgStatement {
   connection: string;
@@ -39,7 +45,7 @@ export interface PgStatement {
 
 const ALIAS = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,60}$/;
 const IDENT = /^[A-Za-z_][A-Za-z0-9_$]{0,62}$/;
-const SECRET_COLUMN = /pass(word|wd)?$|^pwd$|secret|token|api_?key|private_?key|credential|auth_?url|connection_?string/i;
+const SECRET_COLUMN = /pass(word|wd)|pass$|^pwd$|secret|token|api_?key|private_?key|credential|auth_?url|connection_?string/i;
 type Scalar = string | number | boolean | null;
 
 export const pgConfigured = (cfg: FactoryConfig): boolean => Object.keys(cfg.postgres?.connections ?? {}).length > 0;
@@ -127,6 +133,108 @@ function shape(rows: Record<string, unknown>[], mask: boolean): Record<string, u
 
 const cap = (cfg: FactoryConfig, c: PgConnection): number => Math.min(Math.max(c.maxRows ?? 200, 1), 2000);
 
+// ---- Protected columns ----
+
+interface ProtectedRule {
+  text: string;
+  schema?: RegExp;
+  table: RegExp;
+  column: RegExp;
+}
+
+const PART = /^[A-Za-z0-9_$*]{1,63}$/;
+const globName = (g: string): RegExp => new RegExp(`^${g.toLowerCase().replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*')}$`);
+
+export function protectedRules(c: PgConnection): ProtectedRule[] {
+  return (c.protectedColumns ?? []).map((text) => {
+    const parts = String(text).trim().split('.');
+    if ((parts.length !== 2 && parts.length !== 3) || !parts.every((p) => PART.test(p))) {
+      throw new Error(`protectedColumns entry "${text}" must be "schema.table.column" or "table.column".`);
+    }
+    const [schema, table, column] = parts.length === 3 ? parts : [undefined, ...parts];
+    return { text, schema: schema ? globName(schema) : undefined, table: globName(table!), column: globName(column!) };
+  });
+}
+
+const isProtected = (rules: ProtectedRule[], schema: string, table: string, column: string): boolean =>
+  rules.some((r) => (!r.schema || r.schema.test(schema)) && r.table.test(table) && r.column.test(column));
+const tableHasProtected = (rules: ProtectedRule[], schema: string, table: string): boolean => rules.some((r) => (!r.schema || r.schema.test(schema)) && r.table.test(table));
+
+/** Plan keys that name things rather than hold expressions. Everything else that is text is scanned. */
+const PLAN_NAME_KEYS = new Set(['Node Type', 'Parent Relationship', 'Relation Name', 'Schema', 'Alias', 'Strategy', 'Partial Mode', 'Join Type', 'Scan Direction', 'Index Name', 'Command', 'Operation', 'Subplan Name', 'CTE Name', 'Function Name', 'Sort Method', 'Sort Space Type', 'Inner Unique', 'Parallel Aware', 'Async Capable', 'Single Copy']);
+const IDENT_PART = String.raw`(?:"((?:[^"]|"")+)"|([A-Za-z_][A-Za-z0-9_$]*))`;
+const COLUMN_REF = new RegExp(`${IDENT_PART}\\.(?:"((?:[^"]|"")+)"|([A-Za-z_][A-Za-z0-9_$]*)|(\\*))`, 'g');
+const FUNCTION_CALL = /([A-Za-z_][A-Za-z0-9_$]*)\s*\(/g;
+// Compared without case even when quoted: refusing a near-match is safe, missing one is not.
+const unquote = (quoted: string | undefined, bare: string | undefined): string => (quoted !== undefined ? quoted.replace(/""/g, '"') : (bare ?? '')).toLowerCase();
+
+export interface PlanFindings {
+  /** Protected columns the plan reads, as schema.table.column, or schema.table.* for a whole-row reference. */
+  columns: string[];
+  /** Names called like functions anywhere in the plan, to be checked against the database's own functions. */
+  calls: string[];
+  /** Functions scanned as a row source, with their schema. */
+  functionScans: { schema: string; name: string }[];
+}
+
+/** Walks an EXPLAIN (VERBOSE, FORMAT JSON) plan. The planner has already resolved aliases, views, CTEs and "*". */
+export function planFindings(plan: unknown, rules: ProtectedRule[]): PlanFindings {
+  const relations = new Map<string, { schema: string; table: string }[]>();
+  const expressions: string[] = [];
+  const functionScans: PlanFindings['functionScans'] = [];
+  const visit = (node: unknown): void => {
+    if (Array.isArray(node)) return node.forEach(visit);
+    if (!node || typeof node !== 'object') return;
+    const n = node as Record<string, unknown>;
+    if (typeof n['Relation Name'] === 'string') {
+      const alias = String(n.Alias ?? n['Relation Name']).toLowerCase();
+      relations.set(alias, [...(relations.get(alias) ?? []), { schema: String(n.Schema ?? '').toLowerCase(), table: String(n['Relation Name']).toLowerCase() }]);
+    }
+    if (typeof n['Function Name'] === 'string') functionScans.push({ schema: String(n.Schema ?? '').toLowerCase(), name: String(n['Function Name']).toLowerCase() });
+    for (const [k, v] of Object.entries(n)) {
+      if (PLAN_NAME_KEYS.has(k)) continue;
+      if (typeof v === 'string') expressions.push(v);
+      else if (Array.isArray(v) && v.every((x) => typeof x === 'string')) expressions.push(...(v as string[]));
+      else visit(v);
+    }
+  };
+  visit(plan);
+  const columns = new Set<string>();
+  const calls = new Set<string>();
+  for (const raw of expressions) {
+    const e = raw.replace(/'(?:[^']|'')*'/g, "''");
+    for (const m of e.matchAll(COLUMN_REF)) {
+      const alias = unquote(m[1], m[2]);
+      const whole = m[5] === '*';
+      const column = whole ? '*' : unquote(m[3], m[4]);
+      for (const r of relations.get(alias) ?? []) {
+        if (whole ? tableHasProtected(rules, r.schema, r.table) : isProtected(rules, r.schema, r.table, column)) columns.add(`${r.schema}.${r.table}.${column}`);
+      }
+    }
+    for (const m of e.matchAll(FUNCTION_CALL)) calls.add(m[1].toLowerCase());
+  }
+  return { columns: [...columns].sort(), calls: [...calls].sort(), functionScans };
+}
+
+const SYSTEM_SCHEMAS = ['pg_catalog', 'information_schema'];
+
+/** Plans the query and refuses it if the plan reaches a protected column or calls a function the factory cannot see into. */
+async function guardProtected(client: Client, c: PgConnection, sql: string): Promise<void> {
+  const rules = protectedRules(c);
+  if (!rules.length) return;
+  const r = await client.query(`EXPLAIN (VERBOSE, FORMAT JSON) ${sql}`);
+  const f = planFindings(r.rows[0]?.['QUERY PLAN'], rules);
+  if (f.columns.length) {
+    throw new Error(`Refused: the query reads protected column(s) ${f.columns.join(', ')}. Those columns hold credentials and no ad-hoc query may touch them, even renamed, inside an expression, in a filter or sort, or through a whole-row reference such as "t.*" or row_to_json(t). Name only the columns you need.`);
+  }
+  const userScans = f.functionScans.filter((s) => s.schema && !SYSTEM_SCHEMAS.includes(s.schema));
+  const named = f.calls.length
+    ? (await client.query(`SELECT DISTINCT n.nspname || '.' || p.proname AS name FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE lower(p.proname) = ANY($1) AND n.nspname <> ALL($2) AND n.nspname NOT LIKE 'pg\\_%'`, [f.calls, SYSTEM_SCHEMAS])).rows.map((x) => String(x.name))
+    : [];
+  const user = [...new Set([...named, ...userScans.map((s) => `${s.schema}.${s.name}`)])];
+  if (user.length) throw new Error(`Refused: the query calls database function(s) ${user.join(', ')}. On a connection with protected columns only built-in functions are allowed, because a user-defined function could read a protected column itself.`);
+}
+
 export interface PgResult {
   connection: string;
   rows: Record<string, unknown>[];
@@ -141,10 +249,13 @@ export async function pgSelect(cfg: FactoryConfig, input: { connection: unknown;
   if (c.access !== 'select') throw new Error(`Ad-hoc queries are not enabled for "${alias}". Use pg_run with one of its named statements.`);
   const sql = checkSelect(input.sql);
   const max = cap(cfg, c);
+  protectedRules(c);
+  const wrapped = `SELECT * FROM (${sql}\n) AS forge_q LIMIT ${max + 1}`;
   return withClient(cfg, alias, c, async (client) => {
     await client.query('BEGIN TRANSACTION READ ONLY');
     try {
-      const r = await client.query(`SELECT * FROM (${sql}\n) AS forge_q LIMIT ${max + 1}`);
+      await guardProtected(client, c, wrapped);
+      const r = await client.query(wrapped);
       return { connection: alias, sql, rows: shape(r.rows.slice(0, max), true), rowCount: Math.min(r.rows.length, max), truncated: r.rows.length > max };
     } finally {
       await client.query('ROLLBACK').catch(() => undefined);
@@ -160,6 +271,7 @@ export async function pgDescribe(cfg: FactoryConfig, input: { connection: unknow
   const schema = input.schema === undefined || input.schema === '' ? undefined : String(input.schema);
   const table = input.table === undefined || input.table === '' ? undefined : String(input.table);
   for (const id of [schema, table]) if (id !== undefined && !IDENT.test(id)) throw new Error('schema and table must be plain identifiers.');
+  const rules = protectedRules(c);
   return withClient(cfg, alias, c, async (client) => {
     await client.query('BEGIN TRANSACTION READ ONLY');
     try {
@@ -189,7 +301,7 @@ export async function pgDescribe(cfg: FactoryConfig, input: { connection: unknow
       return {
         connection: alias,
         table,
-        columns: cols.rows.map((r) => ({ ...r, ...(r.length ? {} : { length: undefined }), ...(r.default ? {} : { default: undefined }) })),
+        columns: cols.rows.map((r) => ({ ...r, ...(r.length ? {} : { length: undefined }), ...(r.default ? {} : { default: undefined }), ...(isProtected(rules, String(r.schema).toLowerCase(), table.toLowerCase(), String(r.name).toLowerCase()) ? { protected: true } : {}) })),
         primaryKey: keys.rows.filter((k) => k.type === 'PRIMARY KEY').map((k) => k.column),
         unique: [...new Set(keys.rows.filter((k) => k.type === 'UNIQUE').map((k) => k.column))],
         foreignKeys: keys.rows.filter((k) => k.type === 'FOREIGN KEY').map((k) => ({ column: k.column, references: `${k.ref_schema}.${k.ref_table}.${k.ref_column}` })),
@@ -253,7 +365,7 @@ export function pgPrompt(cfg: FactoryConfig): string {
   return [
     '# PostgreSQL',
     'Registered connections:',
-    ...conns.map(([n, c]) => `- ${n}: ${c.access === 'select' ? 'pg_describe, ad-hoc SELECT with pg_query, and named statements' : 'named statements only'}${c.description ? ` — ${c.description.slice(0, 200)}` : ''}`),
+    ...conns.map(([n, c]) => `- ${n}: ${c.access === 'select' ? 'pg_describe, ad-hoc SELECT with pg_query, and named statements' : 'named statements only'}${c.description ? ` — ${c.description.slice(0, 600)}` : ''}${c.access === 'select' && c.protectedColumns?.length ? `\n  Protected columns (a query that reads them in any way is refused, and only built-in functions may be called): ${c.protectedColumns.join(', ')}` : ''}`),
     stmts.length ? 'Named statements (pg_run for reads, pg_write for changes; pass params in order):' : 'No named statement is registered.',
     ...stmts.map(([n, s]) => `- ${n} [${s.connection}, ${s.write ? 'WRITE, needs approval' : 'read'}]${s.params?.length ? ` (${s.params.join(', ')})` : ''}${s.description ? `: ${s.description.slice(0, 300)}` : ''}`),
     'You cannot change data except through a named WRITE statement. If the change you need has no statement, say which statement an administrator would have to add; do not try another route.',

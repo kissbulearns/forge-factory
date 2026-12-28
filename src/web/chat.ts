@@ -1,10 +1,11 @@
-import { $, $$, ago, api, appName, attempt, can, cost, esc, ICON, isActive, md, modal, S, stateChip, tokens } from './core';
+import { attachButton, Tray, trayHtml } from './attach';
+import { $, $$, ago, api, appName, attempt, can, cost, esc, ICON, isActive, md, modal, S, stateChip, toast, tokens } from './core';
 import { Orb, OrbState } from './orb';
 import { Listener, Voice } from './voice';
 
 export const voice = new Voice();
 
-const KIND_LABEL: Record<string, string> = { chat: 'Chat', inventory: 'Inventory', analyze: 'Analysis', change: 'Change', rollback: 'Rollback' };
+const KIND_LABEL: Record<string, string> = { chat: 'Chat', inventory: 'Inventory', analyze: 'Analysis', change: 'Change', rollback: 'Rollback', operation: 'Operation' };
 const STARTERS: [string, string, string][] = [
   ['What runs on this server?', 'Scan IIS and scheduled tasks, and show what is unmapped.', 'Inventory this server and tell me what runs on it, which items are in the catalog, and which are unmapped.'],
   ['Which tools do we manage?', 'Source, published folder, site, pool and task for each.', 'Which applications are in the catalog? For each, where is the source, where is it published, and which IIS site, app pool or scheduled task runs it?'],
@@ -27,13 +28,19 @@ export class ChatView {
   private listener: Listener | undefined;
   private poll = 0;
   private fed = new Set<string>();
+  private tray: Tray | undefined;
 
   constructor(
     private readonly root: HTMLElement,
     private readonly jobId: string | undefined,
   ) {}
 
+  private readonly onKey = (e: KeyboardEvent) => {
+    if (e.key === 'Escape' && voice.speaking && !document.querySelector('.modal')) voice.stop();
+  };
+
   destroy(): void {
+    document.removeEventListener('keydown', this.onKey);
     this.es?.close();
     this.orb?.stop();
     clearInterval(this.poll);
@@ -47,11 +54,13 @@ export class ChatView {
       <section class="thread">
         <div class="transcript" id="transcript"></div>
         <div class="composer"><div class="box">
-          <textarea id="input" rows="1" placeholder="Ask about the server, an application, or a skill…"></textarea>
+          ${trayHtml('atts')}
+          <textarea id="input" rows="1" placeholder="Ask about the server, an application, or a skill… Paste or drop screenshots and files here."></textarea>
           <div class="bar">
             <select id="app" title="Application in scope" ${this.jobId ? 'disabled' : ''}><option value="">No application</option>${appOptions}</select>
             <span class="spacer"></span>
             <span class="small faint" id="hint"></span>
+            ${attachButton('attach')}
             <button class="iconbtn" id="mic" title="Dictate">${ICON.mic}</button>
             <button class="iconbtn" id="stop" title="Stop the job" hidden>${ICON.stop}</button>
             <button class="iconbtn send" id="send" title="Send (Enter)">${ICON.send}</button>
@@ -59,7 +68,8 @@ export class ChatView {
         </div></div>
       </section>
       <aside class="side">
-        <div class="orb-wrap"><canvas id="orb" width="200" height="200"></canvas><div class="orb-state" id="orbState">Ready</div><div class="orb-sub" id="orbSub"></div></div>
+        <div class="orb-wrap"><canvas id="orb" width="200" height="200"></canvas><div class="orb-state" id="orbState">Ready</div><div class="orb-sub" id="orbSub"></div>
+          <div class="speak-ctl" id="speakCtl" hidden><button class="btn sm" id="speakPause">${ICON.pause} Pause</button><button class="btn sm" id="speakStop" title="Stop reading (Esc)">${ICON.stop} Stop</button></div></div>
         <section><h3>Voice</h3>
           <div class="voice-row"><label class="switch"><input type="checkbox" id="voiceOn" ${voice.enabled ? 'checked' : ''}><i></i></label><span>Read replies aloud</span></div>
           <select id="voiceName"></select>
@@ -113,10 +123,15 @@ export class ChatView {
       }
     });
     $('#send', this.root).onclick = () => void this.send(input.value);
+    this.tray = new Tray($('#atts', this.root), $('.composer .box', this.root), input);
+    $('#attach', this.root).onclick = () => this.tray!.open();
     $('#stop', this.root).onclick = () => void attempt(() => api('POST', `/api/jobs/${this.jobId}/cancel`, {}), 'Stopping the job…');
     $<HTMLInputElement>('#voiceOn', this.root).onchange = (e) => voice.setEnabled((e.target as HTMLInputElement).checked);
     $<HTMLSelectElement>('#voiceName', this.root).onchange = (e) => voice.setVoice((e.target as HTMLSelectElement).value);
     $<HTMLInputElement>('#voiceRate', this.root).onchange = (e) => voice.setRate(Number((e.target as HTMLInputElement).value));
+    $('#speakPause', this.root).onclick = () => (voice.paused ? voice.resume() : voice.pause());
+    $('#speakStop', this.root).onclick = () => voice.stop();
+    document.addEventListener('keydown', this.onKey);
     $('#voiceTest', this.root).onclick = () => {
       voice.cancel();
       voice.say('This is Forge. I read my answers aloud with the voice you picked.');
@@ -155,8 +170,8 @@ export class ChatView {
     const sel = $<HTMLSelectElement>('#voiceName', this.root);
     if (!sel) return;
     const all = voice.voices();
-    sel.innerHTML = all.length ? all.map((v) => `<option value="${esc(v.name)}" ${v.name === voice.voiceName ? 'selected' : ''}>${esc(v.name)} — ${esc(v.lang)}</option>`).join('') : '<option>No voices found</option>';
-    $('#voiceNote', this.root).textContent = !voice.supported ? 'This browser cannot speak.' : all.length ? `${all.length} voices from this computer. Natural voices are listed first.` : 'The browser has not reported any voices yet.';
+    sel.innerHTML = all.length ? all.map((v) => `<option value="${esc(v.name)}" ${v.name === voice.voiceName ? 'selected' : ''}>${esc(v.name)} — ${esc(v.lang)}${v.localService ? '' : ' (online)'}</option>`).join('') : '<option>No voices found</option>';
+    $('#voiceNote', this.root).textContent = !voice.supported ? 'This browser cannot speak.' : all.length ? `${all.length} voices. Natural voices are listed first. Voices marked (online) are generated over the network and can start late on a slow connection; the others run on this computer and start at once.` : 'The browser has not reported any voices yet.';
   }
 
   private async loadConvos(): Promise<void> {
@@ -169,19 +184,22 @@ export class ChatView {
   }
 
   private async send(text: string): Promise<void> {
-    const t = text.trim();
+    const att = this.tray?.payload() ?? {};
+    const t = text.trim() || (att.images || att.files ? 'Please look at the attachment(s).' : '');
     if (!t) return;
+    if (this.tray?.loading) return toast('Still reading an attachment. Send again in a moment.', true);
     const input = $<HTMLTextAreaElement>('#input', this.root);
     voice.cancel();
     if (!this.jobId) {
-      const job = await attempt(() => api('POST', '/api/jobs', { kind: 'chat', prompt: t, appId: $<HTMLSelectElement>('#app', this.root).value || undefined, mode: can('developer') ? 'agent' : 'ask', idempotencyKey: `${Date.now()}-${Math.random()}` }));
+      const job = await attempt(() => api('POST', '/api/jobs', { kind: 'chat', prompt: t, ...att, appId: $<HTMLSelectElement>('#app', this.root).value || undefined, mode: can('developer') ? 'agent' : 'ask', idempotencyKey: `${Date.now()}-${Math.random()}` }));
       if (job) location.hash = `#/chat/${job.id}`;
       return;
     }
-    const ok = await attempt(() => api('POST', `/api/jobs/${this.jobId}/messages`, { text: t }));
+    const ok = await attempt(() => api('POST', `/api/jobs/${this.jobId}/messages`, { text: t, ...att }));
     if (ok) {
       input.value = '';
       input.style.height = 'auto';
+      this.tray?.clear();
       this.progress('Queued…');
     }
   }
@@ -226,7 +244,10 @@ export class ChatView {
     const el = document.createElement('div');
     if (item.kind === 'user') {
       el.className = 'msg user';
-      el.innerHTML = `<div>${esc(item.text)}</div>`;
+      const imgs = (item.images ?? []).filter((u: string) => /^data:image\/(png|jpeg|gif|webp);base64,/.test(u));
+      el.innerHTML = `<div>${esc(item.text)}</div>${imgs.length || item.files?.length ? `<div class="msg-atts">${imgs.map((u: string) => `<img src="${esc(u)}" alt="attached image" data-zoom>`).join('')}${(item.files ?? []).map((f: string) => `<a href="javascript:void 0" class="att" data-file="${esc(f)}">${ICON.file}<span class="name">${esc(f.replace(/^attachment-\d+-\d+-/, ''))}</span></a>`).join('')}</div>` : ''}`;
+      el.querySelectorAll<HTMLElement>('[data-file]').forEach((a) => (a.onclick = () => void this.openFile(a.dataset.file!)));
+      el.querySelectorAll<HTMLImageElement>('[data-zoom]').forEach((img) => (img.onclick = () => modal('Attached image', `<img src="${esc(img.src)}" alt="" style="max-width:100%;height:auto;display:block;margin:auto">`)));
     } else if (item.kind === 'assistant') {
       if (!item.streaming) this.texts.set(item.id, item.text);
       el.className = 'msg';
@@ -255,7 +276,7 @@ export class ChatView {
     const out = String(item.output ?? '');
     const firstLine = out.split('\n')[0];
     const brief = item.progress || (item.status !== 'running' && firstLine.length <= 70 && !out.includes('\n') ? firstLine : '');
-    const rich = ['publish', 'rollback', 'input'].includes(item.approvalKind ?? item.name);
+    const rich = ['publish', 'rollback', 'input', 'runtime'].includes(item.approvalKind ?? item.name);
     const body = `${out ? (rich ? `<div class="md">${md(out)}</div>` : `<pre>${esc(out)}</pre>`) : ''}${item.diff ? `<pre class="diff">${item.diff.split('\n').map((l: string) => `<span class="${l.startsWith('+') ? 'add' : l.startsWith('-') ? 'del' : l.startsWith('@@') ? 'hunk' : ''}">${esc(l)}</span>`).join('\n')}</pre>` : ''}`;
     const head = `<span class="ico ${esc(item.status)}">${glyph}</span><span class="title">${esc(item.title)}</span><span class="detail">${esc(item.detail ?? '')}</span>${brief ? `<span class="brief">${esc(brief)}</span>` : ''}`;
     if (!approval) {
@@ -331,7 +352,7 @@ export class ChatView {
     if (!active) this.clearProgress();
     $('#stop', this.root).hidden = !active;
     const input = $<HTMLTextAreaElement>('#input', this.root);
-    const closed = job.kind === 'inventory' || job.kind === 'rollback' || (job.kind === 'change' && active);
+    const closed = job.kind === 'inventory' || job.kind === 'rollback' || job.kind === 'operation' || (job.kind === 'change' && active);
     input.disabled = closed;
     $<HTMLButtonElement>('#send', this.root).disabled = closed;
     input.placeholder = job.kind === 'change' ? (active ? 'The change is in the pipeline. Answer its approval cards above.' : 'Send direction to run another build round…') : closed ? 'This job takes no follow-up. Start a new conversation.' : 'Follow up…';
@@ -376,11 +397,16 @@ export class ChatView {
     let label = 'Ready';
     const s = this.job?.state;
     if (this.listener?.active) [state, label] = ['listening', 'Listening'];
-    else if (voice.speaking) [state, label] = ['speaking', 'Speaking'];
+    else if (voice.speaking) [state, label] = voice.paused ? ['idle', 'Paused'] : ['speaking', 'Speaking'];
     else if (s === 'waiting_for_approval') [state, label] = ['waiting', 'Waiting for you'];
     else if (s === 'running' || s === 'queued' || s === 'waiting_for_retry') [state, label] = ['thinking', s === 'queued' ? 'Queued' : 'Working'];
     else if (s === 'failed') label = 'Stopped on an error';
     this.orb?.set(state);
+    const ctl = $('#speakCtl', this.root);
+    if (ctl) {
+      ctl.hidden = !voice.speaking;
+      $('#speakPause', this.root).innerHTML = voice.paused ? `${ICON.play} Resume` : `${ICON.pause} Pause`;
+    }
     const el = $('#orbState', this.root);
     if (el) el.textContent = label;
     if (state !== 'thinking') $('#orbSub', this.root).textContent = this.job?.step ?? '';

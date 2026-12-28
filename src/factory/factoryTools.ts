@@ -5,9 +5,10 @@ import type { Audit } from './audit';
 import { Catalog, describeApp } from './catalog';
 import type { FactoryConfig } from './config';
 import { deployments, healthCheck, listSnapshots } from './deploy';
-import { analyse, collect, latestInventory, saveInventory, summarise } from './inventory';
+import { analyse, collect, latestInventory, saveInventory, summarise, withCatalog } from './inventory';
 import type { Job, JobStore } from './jobs';
 import { pgDescribe, pgRun, pgSelect, statement } from './postgres';
+import { provisionApp, RUNTIME_ACTIONS, RuntimeAction, runtimeAction, runtimeState } from './runtime';
 import { sfDescribe, sfQuery } from './salesforce';
 import type { Skills } from './skills';
 import type { Store } from './store';
@@ -87,8 +88,9 @@ export async function statusOf(store: Store, app: NonNullable<ReturnType<Catalog
     iis: site ? { site: site.site, application: site.application, state: site.state, appPool: site.appPool, appPoolState: site.appPoolState, appPoolSharedWith: site.appPoolSharedWith, asOf: inv!.collectedAt } : app.iis?.site ? 'In the catalog, but not seen in the last inventory.' : undefined,
     scheduledTasks: tasks.map((t) => ({ name: t.name, state: t.state, lastRunTime: t.lastRunTime, lastResult: t.lastResult, nextRunTime: t.nextRunTime, asOf: inv!.collectedAt })),
     inventoryIsSample: inv?.sample || undefined,
+    runtime: app.runtime ? { ...app.runtime, lastKnown: runtimeState(store, app.id) } : undefined,
     lastDeployments: deployments(store, app.id).slice(0, 5).map((d) => ({ at: d.at, action: d.action, by: d.by, outcome: d.outcome, job: d.jobId, snapshot: d.snapshotId, filesAdded: d.added.length, filesChanged: d.changed.length })),
-    backups: listSnapshots(store, app).slice(0, 10).map((s) => ({ id: s.id, createdAt: s.createdAt, files: s.files.length, verified: s.verified, job: s.jobId })),
+    backups: listSnapshots(store, app).slice(0, 10).map((s) => ({ id: s.id, createdAt: s.createdAt, files: s.files.length, sourceFiles: s.source?.files.length, verified: s.verified, job: s.jobId })),
   };
 }
 
@@ -100,7 +102,8 @@ const getInventory: Tool = {
   title: (a) => ({ title: a.refresh ? 'Scan server inventory' : 'Read server inventory' }),
   async run(a, ctx) {
     const x = ext(ctx);
-    let inv = a.refresh ? undefined : latestInventory(x.store);
+    const stored = a.refresh ? undefined : latestInventory(x.store);
+    let inv = stored && withCatalog(stored, x.catalog.all());
     if (!inv) {
       const { raw, sample } = await collect(x.cfg, (text) => ctx.update({ progress: text }), ctx.signal);
       inv = analyse(raw, x.cfg, x.catalog.all(), sample);
@@ -304,4 +307,68 @@ const pgWriteTool: Tool = {
   },
 };
 
-export const FACTORY_TOOLS: Tool[] = [catalogList, catalogGet, appStatus, getInventory, useSkill, saveSkill, saveProfile, sfDescribeTool, sfQueryTool, pgDescribeTool, pgQueryTool, pgRunTool, pgWriteTool];
+const createApplication: Tool = {
+  name: 'create_application',
+  kind: 'meta',
+  description: 'Create a brand-new application in the factory: makes its empty source and published folders on the server and a DRAFT catalog entry allowing analyze, modify, publish, rollback, run and schedule. A developer approves the creation; an administrator must still approve the entry before code can be built into it. Then raise the code as a change request on the new entry. Use this when the operator asks for a new tool, not for an existing codebase.',
+  parameters: obj({ name: { type: 'string', description: 'Human name; the ID and folder names are derived from it.' }, type: { type: 'string', enum: ['python-iis', 'python-batch', 'dotnet-iis', 'salesforce', 'other'] }, environment: { type: 'string', enum: ['development', 'test', 'production'] }, notes: { type: 'string', description: 'What the application is for.' } }, ['name', 'type']),
+  title: (a) => ({ title: `Create application ${a.name ?? ''}` }),
+  async run(a, ctx) {
+    const x = ext(ctx);
+    if (!x.cfg.newApps) throw new Error('New applications are not enabled: an administrator sets newApps in factory.config.json.');
+    if (!x.canSee('*')) throw new Error('Creating applications is limited to operators with access to all applications.');
+    ctx.update({ output: `Name: ${a.name}\nType: ${a.type}\nEnvironment: ${a.environment ?? 'development'}\nFolders: ${x.cfg.newApps.sourceRoot}\\<id> and ${x.cfg.newApps.publishedRoot}\\<id>\n\nThe entry is created as a draft. An administrator approves it before anything is built.` });
+    await ctx.approve({ kind: 'provision', reason: 'Creates two empty folders on the server and a draft catalog entry.' });
+    const app = provisionApp(x.cfg, x.catalog, { ...a, owner: x.job.owner });
+    x.audit.record(x.job.owner, 'catalog.provisioned', { target: app.id, correlationId: x.job.id, detail: { sourcePath: app.sourcePath, publishedPath: app.publishedPath } });
+    return { result: `Created draft entry "${app.id}" with source ${app.sourcePath} and published folder ${app.publishedPath}. Next: an administrator approves it on the Catalog page; then raise a change request on it describing the code to build.`, display: app.id };
+  },
+};
+
+const appRuntime: Tool = {
+  name: 'app_runtime',
+  kind: 'meta',
+  description: [
+    'Run, serve or schedule a catalogued application on this server, or check how it is doing. Actions:',
+    '- status: task state, last and next run, last result, whether a service answers. No approval.',
+    '- configure: register its task. kind "batch" (runs and exits; schedule none/daily/weekly/minutes) or "service" (keeps running, e.g. a Flask app; gets a port from the configured range, and APP_HOST and APP_PORT in its .env). A service is started right away. Leave kind out to use the kind declared in the application\'s forge-app.json; its settings are written to .env at configure, start and run.',
+    '- run (batch, once now, output returned), start / stop (service), enable / disable (the schedule), remove (unregister).',
+    'Everything except status waits for a releaser to approve the exact task. The entry must be approved with "schedule" (configure, enable, disable, remove) or "run" (run, start, stop) allowed.',
+    'The launcher must already be published: a .bat in the published folder (default run.bat) that calls the program by absolute path with %~dp0 (for example "%~dp0.venv\\Scripts\\python.exe" "%~dp0app.py"), so the factory can recognise its process. Applications read their settings, including APP_HOST and APP_PORT, from the .env file next to them, which an administrator fills in on the catalog page; you never see or write those values.',
+  ].join('\n'),
+  parameters: obj(
+    {
+      app_id: { type: 'string' },
+      action: { type: 'string', enum: [...RUNTIME_ACTIONS] },
+      kind: { type: 'string', enum: ['batch', 'service'] },
+      entry: { type: 'string', description: 'Launcher relative to the published folder. Default run.bat.' },
+      arguments: { type: 'string', description: 'Fixed arguments for the launcher. Letters, digits, spaces and _ - . = : , / \\ only.' },
+      port: { type: 'integer', description: 'Service only. Leave out to take the next free port in the range.' },
+      schedule: obj({ type: { type: 'string', enum: ['none', 'daily', 'weekly', 'minutes'] }, at: { type: 'string', description: 'HH:MM, 24-hour server time, for daily and weekly.' }, days: { type: 'array', items: { type: 'string' }, description: 'Weekdays for weekly.' }, every: { type: 'integer', description: 'Minutes, 5 to 1440, for minutes.' } }, ['type']),
+    },
+    ['app_id', 'action'],
+  ),
+  title: (a) => ({ title: `${String(a.action ?? 'status').replace(/^./, (c: string) => c.toUpperCase())} ${a.app_id ?? ''}`, detail: a.action === 'configure' ? `${a.kind ?? ''} ${a.schedule?.type && a.kind !== 'service' ? a.schedule.type : ''}`.trim() : undefined }),
+  async run(a, ctx) {
+    const x = ext(ctx);
+    const id = String(a.app_id ?? '');
+    if (!x.catalog.get(id) || !x.canSee(id)) throw new Error(`No application "${id}" in the catalog.`);
+    const action = String(a.action ?? 'status') as RuntimeAction;
+    const { text } = await runtimeAction(
+      {
+        cfg: x.cfg, store: x.store, catalog: x.catalog, audit: x.audit, actor: x.job.owner, jobId: x.job.id, signal: ctx.signal,
+        progress: (p) => ctx.update({ progress: p }),
+        approve: async (preview, reason, danger) => {
+          ctx.update({ output: preview });
+          await ctx.approve({ kind: 'runtime', reason, danger });
+        },
+      },
+      id,
+      action,
+      a,
+    );
+    return { result: text, display: text.split('\n')[0].slice(0, 160) };
+  },
+};
+
+export const FACTORY_TOOLS: Tool[] = [catalogList, catalogGet, appStatus, getInventory, useSkill, saveSkill, saveProfile, sfDescribeTool, sfQueryTool, pgDescribeTool, pgQueryTool, pgRunTool, pgWriteTool, createApplication, appRuntime];

@@ -5,7 +5,34 @@ import { isSafeId, now, slugify, Store, writeAtomic } from './store';
 
 export const APP_TYPES = ['python-iis', 'python-batch', 'dotnet-iis', 'salesforce', 'other'] as const;
 export const ENVIRONMENTS = ['development', 'test', 'production'] as const;
-export const ACTIONS = ['analyze', 'modify', 'publish', 'rollback'] as const;
+export const ACTIONS = ['analyze', 'modify', 'publish', 'rollback', 'run', 'schedule'] as const;
+
+export const WEEKDAYS = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'] as const;
+export interface Schedule {
+  /** startup: started by the worker when it comes up after the server boots. */
+  type: 'none' | 'startup' | 'daily' | 'weekly' | 'minutes';
+  /** HH:MM, 24-hour, server time. */
+  at?: string;
+  days?: (typeof WEEKDAYS)[number][];
+  every?: number;
+}
+
+/**
+ * How the application is run. Set only by an approved runtime action, never by editing the entry.
+ * batch: runs, does its work and exits; on demand and/or on a schedule. service: keeps running (a web app), watched by its task.
+ */
+export interface AppRuntime {
+  kind: 'batch' | 'service';
+  /** Launcher script, relative to the published folder. */
+  entry: string;
+  arguments?: string;
+  port?: number;
+  schedule?: Schedule;
+  taskName: string;
+  taskFolder: string;
+  configuredBy: string;
+  configuredAt: string;
+}
 
 export interface AppEntry {
   schema: 1;
@@ -26,6 +53,7 @@ export interface AppEntry {
   iis?: { site?: string; application?: string; appPool?: string; bindings?: string[]; dedicatedAppPool?: boolean };
   tasks?: { name: string; path?: string; action?: string; workingDirectory?: string; schedule?: string }[];
   healthCheck?: { url?: string; expectStatus?: number };
+  runtime?: AppRuntime;
   backup: { location?: string; retention?: number };
   /**
    * exclude: never copied, backed up or published (logs, caches, secrets).
@@ -80,7 +108,7 @@ export class Catalog {
       if (!v) return undefined;
       const abs = path.resolve(v);
       if (!isAllowedPath(this.cfg, abs)) {
-        throw new Error(`${key} "${v}" is outside the folders the factory may use. An administrator adds folders to allowedRoots in factory.config.json.`);
+        throw new Error(`${key} "${v}" is outside the folders the factory may use. A releaser can approve the folder from the entry's dialog or the Settings page.`);
       }
       return abs;
     };
@@ -111,6 +139,7 @@ export class Catalog {
         ? raw.tasks.filter((t: any) => t && str(t.name)).slice(0, 30).map((t: any) => ({ name: str(t.name, 200)!, path: str(t.path, 300), action: str(t.action, 500), workingDirectory: str(t.workingDirectory, 400), schedule: str(t.schedule, 300) }))
         : undefined,
       healthCheck: healthUrl ? { url: healthUrl, expectStatus: Number.isInteger(raw.healthCheck?.expectStatus) ? raw.healthCheck.expectStatus : 200 } : undefined,
+      runtime: existing?.runtime,
       backup: { location: backupLocation ? path.resolve(backupLocation) : undefined, retention: Number.isInteger(raw.backup?.retention) && raw.backup.retention > 0 ? Math.min(raw.backup.retention, 50) : undefined },
       rules: {
         exclude: raw.rules?.exclude ? strList(raw.rules.exclude) : (existing?.rules.exclude ?? DEFAULT_EXCLUDES),
@@ -165,6 +194,21 @@ export class Catalog {
     return entry;
   }
 
+  /** Records (or clears) how the application is run, after an approved runtime action. Not a material change: the action itself was approved. */
+  setRuntime(id: string, runtime: AppRuntime | undefined): AppEntry {
+    const all = this.all();
+    const entry = all.find((a) => a.id === id);
+    if (!entry) throw new Error(`No application "${id}".`);
+    const old = entry.runtime?.taskName;
+    entry.runtime = runtime;
+    const tasks = (entry.tasks ?? []).filter((t) => t.name !== old);
+    if (runtime) tasks.push({ name: runtime.taskName, path: runtime.taskFolder, action: `${runtime.entry}${runtime.arguments ? ` ${runtime.arguments}` : ''}`, workingDirectory: entry.publishedPath, schedule: runtime.kind === 'service' ? 'service (kept running)' : describeSchedule(runtime.schedule) });
+    entry.tasks = tasks.length ? tasks : undefined;
+    entry.updatedAt = now();
+    this.write(all);
+    return entry;
+  }
+
   setSuggested(id: string, suggested: Record<string, unknown>): void {
     const all = this.all();
     const entry = all.find((a) => a.id === id);
@@ -193,6 +237,14 @@ export class Catalog {
   }
 }
 
+export function describeSchedule(s?: Schedule): string {
+  if (!s || s.type === 'none') return 'on demand only';
+  if (s.type === 'startup') return 'when the server starts';
+  if (s.type === 'daily') return `daily at ${s.at}`;
+  if (s.type === 'weekly') return `weekly on ${(s.days ?? []).join(', ')} at ${s.at}`;
+  return `every ${s.every} minutes`;
+}
+
 /** Compact description of an entry for the model. */
 export function describeApp(a: AppEntry): string {
   const lines = [
@@ -205,6 +257,7 @@ export function describeApp(a: AppEntry): string {
   if (a.buildCommands.length) lines.push(`- Build: ${a.buildCommands.join(' ; ')}`);
   if (a.testCommands.length) lines.push(`- Tests: ${a.testCommands.join(' ; ')}`);
   if (a.healthCheck?.url) lines.push(`- Health check: ${a.healthCheck.url}`);
+  if (a.runtime) lines.push(`- Runtime: ${a.runtime.kind}, runs ${a.runtime.entry}${a.runtime.arguments ? ` ${a.runtime.arguments}` : ''}${a.runtime.port ? ` on port ${a.runtime.port}` : ''} · ${a.runtime.kind === 'service' ? 'kept running' : describeSchedule(a.runtime.schedule)} · task ${a.runtime.taskFolder}${a.runtime.taskName}`);
   lines.push(`- Allowed actions: ${a.allowedActions.join(', ') || 'none'}`);
   if (a.notes) lines.push(`- Notes: ${a.notes}`);
   return lines.join('\n');

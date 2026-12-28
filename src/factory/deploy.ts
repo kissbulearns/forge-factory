@@ -59,7 +59,21 @@ export function copyFiles(from: string, to: string, files: string[]): void {
   for (const rel of files) {
     const dst = path.join(to, rel);
     fs.mkdirSync(path.dirname(dst), { recursive: true });
-    fs.copyFileSync(path.join(from, rel), dst);
+    copyWithRetry(path.join(from, rel), dst);
+  }
+}
+
+/** A just-stopped process or a virus scanner can hold a file for a few seconds; wait for it rather than stop half-way. */
+function copyWithRetry(src: string, dst: string): void {
+  for (let i = 0; ; i++) {
+    try {
+      fs.copyFileSync(src, dst);
+      return;
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code;
+      if (i >= 20 || !(code === 'EBUSY' || code === 'EPERM' || code === 'EACCES')) throw e;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
+    }
   }
 }
 
@@ -81,6 +95,18 @@ export function diffManifests(artifact: Manifest, target: Manifest): Changes {
 }
 
 const excludes = (app: AppEntry): string[] => app.rules.exclude;
+
+/** What builds regenerate at any depth. It is never part of a change: not reviewed, not written back to the source. */
+export const GENERATED_OUTPUTS = ['**/obj/**', '**/bin/Debug/**', '**/bin/Release/**', '**/node_modules/**', '**/__pycache__/**', '**/*.pyc', '**/.venv/**', '**/.pytest_cache/**', '**/TestResults/**'];
+
+/** The files that make up a change: the catalog excludes, generated output, and the build's artifact folder left out. */
+export const changeExcludes = (app: AppEntry): string[] => [...excludes(app), ...GENERATED_OUTPUTS, ...(app.artifactDir ? [`${app.artifactDir.replace(/\\/g, '/').replace(/\/+$/, '')}/**`] : [])];
+
+/** The source manifest narrowed to the files a change is made of, so both sides of a comparison match. */
+export const changeFiles = (app: AppEntry, m: Manifest): Manifest => {
+  const skip = changeExcludes(app);
+  return { ...m, files: m.files.filter((f) => !matches(f.path, skip)) };
+};
 
 /** Copies the approved source into the job's own folder. Everything a change request edits is this copy. */
 export function prepareWorkspace(app: AppEntry, workDir: string): Manifest {
@@ -110,7 +136,7 @@ export function buildPreview(app: AppEntry, workDir: string, sourceManifest: Man
   if (!app.publishedPath) throw new Error(`${app.name} has no published folder in the catalog.`);
   const artifact = manifestOf(artifactRoot(app, workDir), [...excludes(app), ...(app.rules.publishExclude ?? [])]);
   const target = fs.existsSync(app.publishedPath) ? manifestOf(app.publishedPath, excludes(app)) : { files: [], hash: '' };
-  const work = manifestOf(workDir, excludes(app));
+  const work = manifestOf(workDir, changeExcludes(app));
   return {
     appId: app.id,
     environment: app.environment,
@@ -118,7 +144,7 @@ export function buildPreview(app: AppEntry, workDir: string, sourceManifest: Man
     artifactHash: artifact.hash,
     sourceHash: sourceManifest.hash,
     changes: diffManifests(artifact, target),
-    sourceChanges: diffManifests(work, sourceManifest),
+    sourceChanges: diffManifests(work, changeFiles(app, sourceManifest)),
     sameFolder: !!app.sourcePath && path.resolve(app.sourcePath) === path.resolve(app.publishedPath) && !app.artifactDir,
   };
 }
@@ -132,30 +158,61 @@ export interface Snapshot {
   publishedPath: string;
   files: FileEntry[];
   hash: string;
+  /** Present when the source is a separate folder: a full copy of it, stored under source/. */
+  source?: { path: string; files: FileEntry[]; hash: string };
+  /** True only when every copied file, published and source, re-read with its recorded hash. */
   verified: boolean;
+}
+
+const sameDir = (a?: string, b?: string): boolean => !!a && !!b && path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase();
+
+/** The source folder needs its own backup when it exists and is not the published folder. */
+export const separateSource = (app: AppEntry): boolean => !!app.sourcePath && !sameDir(app.sourcePath, app.publishedPath) && fs.existsSync(app.sourcePath);
+
+function copyVerified(from: string, to: string, m: Manifest): boolean {
+  fs.mkdirSync(to, { recursive: true });
+  copyFiles(from, to, m.files.map((f) => f.path));
+  return m.files.every((f) => {
+    try {
+      return sha256(fs.readFileSync(path.join(to, f.path))) === f.sha256;
+    } catch {
+      return false;
+    }
+  });
+}
+
+function checkCopy(dir: string, files: FileEntry[]): void {
+  for (const f of files) {
+    let ok = false;
+    try {
+      ok = sha256(fs.readFileSync(path.join(dir, f.path))) === f.sha256;
+    } catch {
+      ok = false;
+    }
+    if (!ok) throw new Error(`Snapshot file ${f.path} is missing or does not match its recorded hash. Nothing was restored.`);
+  }
 }
 
 export const backupDir = (store: Store, app: AppEntry): string => app.backup.location ?? store.p('backups', app.id);
 
 /**
- * Full snapshot of the published folder (minus excluded paths), then a second pass that re-reads
- * every copied file and compares hashes. Publish must not start unless verified is true.
+ * Full snapshot of the published folder and, when it is a separate folder, of the source folder
+ * (minus excluded paths), then a second pass that re-reads every copied file and compares hashes.
+ * Publish must not start unless verified is true.
  */
 export function createSnapshot(store: Store, app: AppEntry, jobId: string, sourceRevision: string): Snapshot {
   if (!app.publishedPath) throw new Error('No published folder.');
   const id = `snap_${now().replace(/[-:.TZ]/g, '').slice(0, 14)}_${jobId.slice(-6)}`;
   const dir = path.join(backupDir(store, app), id);
   const m = fs.existsSync(app.publishedPath) ? manifestOf(app.publishedPath, excludes(app)) : { files: [], hash: sha256('') };
-  fs.mkdirSync(path.join(dir, 'files'), { recursive: true });
-  copyFiles(app.publishedPath, path.join(dir, 'files'), m.files.map((f) => f.path));
-  const verified = m.files.every((f) => {
-    try {
-      return sha256(fs.readFileSync(path.join(dir, 'files', f.path))) === f.sha256;
-    } catch {
-      return false;
-    }
-  });
-  const snap: Snapshot = { id, appId: app.id, createdAt: now(), jobId, sourceRevision, publishedPath: app.publishedPath, files: m.files, hash: m.hash, verified };
+  let verified = copyVerified(app.publishedPath, path.join(dir, 'files'), m);
+  let source: Snapshot['source'];
+  if (separateSource(app)) {
+    const s = manifestOf(app.sourcePath!, excludes(app));
+    verified = copyVerified(app.sourcePath!, path.join(dir, 'source'), s) && verified;
+    source = { path: app.sourcePath!, files: s.files, hash: s.hash };
+  }
+  const snap: Snapshot = { id, appId: app.id, createdAt: now(), jobId, sourceRevision, publishedPath: app.publishedPath, files: m.files, hash: m.hash, source, verified };
   writeJsonAtomic(path.join(dir, 'manifest.json'), snap);
   return snap;
 }
@@ -192,6 +249,8 @@ export interface Deployment {
   artifactHash?: string;
   added: string[];
   changed: string[];
+  /** Files the publish added to a separate source folder, so a rollback can take them out again. */
+  sourceAdded?: string[];
   outcome: 'succeeded' | 'failed';
   health?: Health;
   error?: string;
@@ -217,39 +276,40 @@ export function applyToSource(app: AppEntry, workDir: string, changes: Changes, 
 /**
  * Restores a snapshot: re-verifies its hashes, copies its files back, and removes files that
  * deployments made after the snapshot had added. Retained and excluded paths are never touched.
+ * A snapshot that holds the source folder restores it too; every hash is checked before either folder is written.
  */
-export function restoreSnapshot(store: Store, app: AppEntry, snapshotId: string): { restored: number; removed: string[] } {
+export function restoreSnapshot(store: Store, app: AppEntry, snapshotId: string): { restored: number; removed: string[]; sourceRestored?: number; sourceRemoved?: string[] } {
   const snap = listSnapshots(store, app).find((s) => s.id === snapshotId);
   if (!snap) throw new Error(`Snapshot ${snapshotId} was not found for ${app.name}.`);
   if (!app.publishedPath || path.resolve(snap.publishedPath) !== path.resolve(app.publishedPath)) throw new Error('The snapshot was taken from a different published folder than the catalog now records.');
+  if (snap.source && !sameDir(snap.source.path, app.sourcePath)) throw new Error('The snapshot was taken from a different source folder than the catalog now records. Nothing was restored.');
   const dir = path.join(backupDir(store, app), snap.id, 'files');
-  for (const f of snap.files) {
-    let ok = false;
-    try {
-      ok = sha256(fs.readFileSync(path.join(dir, f.path))) === f.sha256;
-    } catch {
-      ok = false;
+  const srcDir = path.join(backupDir(store, app), snap.id, 'source');
+  checkCopy(dir, snap.files);
+  if (snap.source) checkCopy(srcDir, snap.source.files);
+
+  const later = deployments(store, app.id).filter((d) => d.action === 'publish' && d.at >= snap.createdAt);
+  const strip = (root: string, inSnap: Set<string>, added: Iterable<string>, retain: string[]): string[] => {
+    const out: string[] = [];
+    for (const rel of new Set(added)) {
+      if (inSnap.has(rel) || matches(rel, retain) || matches(rel, excludes(app))) continue;
+      const abs = path.join(root, rel);
+      if (fs.existsSync(abs)) {
+        fs.rmSync(abs, { force: true });
+        out.push(rel);
+      }
     }
-    if (!ok) throw new Error(`Snapshot file ${f.path} is missing or does not match its recorded hash. Nothing was restored.`);
-  }
-  const inSnap = new Set(snap.files.map((f) => f.path));
-  const addedSince = new Set(
-    deployments(store, app.id)
-      .filter((d) => d.action === 'publish' && d.at >= snap.createdAt)
-      .flatMap((d) => d.added),
-  );
-  const removed: string[] = [];
-  for (const rel of addedSince) {
-    if (inSnap.has(rel) || matches(rel, app.rules.alwaysRetain) || matches(rel, excludes(app))) continue;
-    const abs = path.join(app.publishedPath, rel);
-    if (fs.existsSync(abs)) {
-      fs.rmSync(abs, { force: true });
-      removed.push(rel);
-    }
-  }
+    return out;
+  };
+
+  const removed = strip(app.publishedPath, new Set(snap.files.map((f) => f.path)), later.flatMap((d) => d.added), app.rules.alwaysRetain);
   const files = snap.files.map((f) => f.path).filter((f) => !matches(f, app.rules.alwaysRetain));
   copyFiles(dir, app.publishedPath, files);
-  return { restored: files.length, removed };
+  if (!snap.source) return { restored: files.length, removed };
+
+  const sourceRemoved = strip(snap.source.path, new Set(snap.source.files.map((f) => f.path)), later.flatMap((d) => d.sourceAdded ?? []), []);
+  copyFiles(srcDir, snap.source.path, snap.source.files.map((f) => f.path));
+  return { restored: files.length, removed, sourceRestored: snap.source.files.length, sourceRemoved };
 }
 
 export interface Health {
